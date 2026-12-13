@@ -2262,6 +2262,155 @@ select {
   color: var(--ink-3);
 }
 
+/* ── 第6批：多 Agent 一键同步 ──────────────────────────────────────────── */
+
+.agent-table {
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-item {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.agent-row {
+  padding: 16px 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 18px;
+  align-items: start;
+}
+
+.agent-id {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.agent-name .live-dot {
+  margin-right: 0;
+}
+
+.agent-dir {
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.agent-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+.agent-state {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.agent-hint {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--signal-warn);
+}
+
+.agent-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agent-actions-row {
+  display: flex;
+  gap: 6px;
+}
+
+.agent-actions .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agent-result {
+  margin: 0 6px 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-result-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.agent-result-head > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agent-result-path {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-3);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.agent-counts {
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.agent-result .output-name {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.agent-guide {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.agent-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.out-dot.updated {
+  background: var(--signal-blue);
+}
+
+.out-dot.unchanged {
+  background: var(--ink-3);
+  opacity: 0.45;
+}
+
 @keyframes traceFlow {
   from {
     stroke-dashoffset: 162;
@@ -2290,5 +2439,24 @@ select {
   }
   .skill-actions {
     justify-content: flex-start;
+  }
+  .agent-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .agent-actions {
+    align-items: flex-start;
+  }
+  .agent-result-head {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .agent-result-head > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agent-result-path {
+    text-align: left;
   }
 }

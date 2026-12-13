@@ -8,6 +8,7 @@ import { isSafeEntryId } from '../core/entryEdit'
 import { isSafeVersionLabel } from '../core/history'
 import { isDraftFileName } from '../core/inbox'
 import { isSafeQueueFileName } from '../core/queue'
+import { isAgentId } from '../core/agents'
 import { CORE_SKILL_SLUG, isSafeSkillSlug } from '../core/skills'
 import { suggestSaveFileName } from '../core/template'
 import {
@@ -17,25 +18,31 @@ import {
   createEntry,
   deleteSkill,
   ensureVaultInitialized,
+  exportAgentSkills,
   generateEntryFiles,
   getVaultSubDirPath,
   moveEntryToTrash,
   purgeInboxDraft,
   purgeQueueFile,
+  readAgentsState,
   readEntry,
   readEntryVersion,
   readInboxState,
   readSkill,
   readSkillsState,
   recordEntryReuse,
+  resetAgentDir,
   resolveVaultPaths,
   restoreCoreSkill,
   restoreEntryFromTrash,
   rollbackEntryVersion,
   saveEntryFile,
+  setAgentDir,
+  syncAgentSkills,
   updateEntry
 } from '../core/vault'
-import type { VaultSubDir } from '../core/types'
+import type { AgentEnv } from '../core/vault'
+import type { AgentId, VaultSubDir } from '../core/types'
 import icon from '../../resources/icon.png?asset'
 
 const ALLOWED_SUBDIRS = new Set<VaultSubDir>([
@@ -54,7 +61,24 @@ const E2E_QUEUE_FILES = (process.env['LIANDANLU_E2E_QUEUE_FILES']?.trim() || '')
   .split(';')
   .map((item) => item.trim())
   .filter(Boolean)
+/**
+ * Test-only seams for Agent sync, so an automated run never touches the real Agent folders:
+ * the home directory Agent folders are resolved from, and the answers of the two directory pickers.
+ */
+const E2E_AGENT_HOME = process.env['LIANDANLU_E2E_AGENT_HOME']?.trim() || ''
+const E2E_AGENT_PICK_DIR = process.env['LIANDANLU_E2E_AGENT_PICK_DIR']?.trim() || ''
+const E2E_AGENT_EXPORT_DIR = process.env['LIANDANLU_E2E_AGENT_EXPORT_DIR']?.trim() || ''
 let lastOutputDir = ''
+
+function requireAgentId(id: unknown): AgentId {
+  if (!isAgentId(id)) throw new Error('未知的 Agent')
+  return id
+}
+
+/** Where the default Agent skill directories are resolved from on this machine. */
+function agentEnv(): AgentEnv {
+  return { home: E2E_AGENT_HOME || app.getPath('home'), env: process.env }
+}
 
 function requireEntryId(id: unknown): string {
   if (!isSafeEntryId(id)) throw new Error('条目编号无效')
@@ -132,6 +156,27 @@ async function pickQueueFiles(parent: BrowserWindow | null): Promise<string[] | 
     : await dialog.showOpenDialog(options)
   if (result.canceled || result.filePaths.length === 0) return null
   return result.filePaths
+}
+
+async function pickAgentDir(
+  parent: BrowserWindow | null,
+  title: string,
+  buttonLabel: string,
+  e2eDir: string,
+  defaultPath?: string
+): Promise<string | null> {
+  if (e2eDir) return e2eDir
+  const options: OpenDialogOptions = {
+    title,
+    buttonLabel,
+    defaultPath: defaultPath || app.getPath('home'),
+    properties: ['openDirectory', 'createDirectory']
+  }
+  const result = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
 }
 
 /**
@@ -456,6 +501,58 @@ app.whenReady().then(async () => {
       state: await readSkillsState(vaultRoot),
       snapshot: await ensureVaultInitialized(vaultRoot)
     }
+  })
+
+  ipcMain.handle('agents:state', async () => readAgentsState(vaultRoot, agentEnv()))
+
+  ipcMain.handle('agents:sync', async (_, id: unknown) =>
+    syncAgentSkills(vaultRoot, requireAgentId(id), agentEnv())
+  )
+
+  ipcMain.handle('agents:export', async (event, id: unknown) => {
+    const agentId = requireAgentId(id)
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const targetDir = await pickAgentDir(
+      parent,
+      '选择导出位置（会在里面新建一个技能包文件夹）',
+      '导出到这里',
+      E2E_AGENT_EXPORT_DIR
+    )
+    if (!targetDir) return { cancelled: true }
+    const { result, state } = await exportAgentSkills(vaultRoot, agentId, targetDir, agentEnv())
+    return { cancelled: false, result, state }
+  })
+
+  ipcMain.handle('agents:chooseDir', async (event, id: unknown) => {
+    const agentId = requireAgentId(id)
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const current = (await readAgentsState(vaultRoot, agentEnv())).agents.find(
+      (item) => item.id === agentId
+    )
+    const targetDir = await pickAgentDir(
+      parent,
+      `选择 ${current?.name ?? '这个 Agent'} 的技能目录`,
+      '使用这个目录',
+      E2E_AGENT_PICK_DIR,
+      current?.dir
+    )
+    if (!targetDir) return { cancelled: true }
+    return { cancelled: false, state: await setAgentDir(vaultRoot, agentId, targetDir, agentEnv()) }
+  })
+
+  ipcMain.handle('agents:resetDir', async (_, id: unknown) => ({
+    state: await resetAgentDir(vaultRoot, requireAgentId(id), agentEnv())
+  }))
+
+  // Only a directory this app itself resolved is ever opened; the page cannot pass a path.
+  ipcMain.handle('agents:openDir', async (_, id: unknown) => {
+    const agentId = requireAgentId(id)
+    const agent = (await readAgentsState(vaultRoot, agentEnv())).agents.find(
+      (item) => item.id === agentId
+    )
+    if (!agent || agent.connection !== 'ready') return { ok: false }
+    const errMsg = await shell.openPath(agent.dir)
+    return { ok: errMsg === '' }
   })
 
   ipcMain.on('vault:purgeSync', (event, payload: unknown) => {

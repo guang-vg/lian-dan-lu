@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
+  AgentId,
   EntryDraft,
   EntryPatch,
   GenerateRequest,
@@ -38,6 +39,12 @@ const forgeApi: ForgeApi = {
   condenseTopicSkill: (topic: string) => ipcRenderer.invoke('skills:condense', topic),
   deleteSkill: (slug: string) => ipcRenderer.invoke('skills:delete', slug),
   restoreCoreSkill: () => ipcRenderer.invoke('skills:restoreCore'),
+  getAgentsState: () => ipcRenderer.invoke('agents:state'),
+  syncAgentSkills: (id: AgentId) => ipcRenderer.invoke('agents:sync', id),
+  exportAgentSkills: (id: AgentId) => ipcRenderer.invoke('agents:export', id),
+  chooseAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:chooseDir', id),
+  resetAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:resetDir', id),
+  openAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:openDir', id),
   getDroppedPaths: (files: DroppedFile[]) =>
     files
       .map((file) => {

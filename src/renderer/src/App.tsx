@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_TOPIC } from '@core/entryEdit'
 import { extractTopics } from '@core/format'
 import type {
+  AgentId,
+  AgentsState,
   EntryDraft,
   EntryKind,
   EntryPatch,
@@ -15,17 +17,18 @@ import type {
   SkillDetail,
   SkillSummary,
   SkillsState,
+  SyncResult,
   TemplateVar,
   VaultEntry,
   VaultSnapshot,
   VaultSubDir
 } from '@core/types'
+import { AgentsView } from './components/AgentsView'
 import { CommandPalette } from './components/CommandPalette'
 import { BrandMarkIcon } from './components/Icons'
 import { InboxView } from './components/InboxView'
 import { LibraryView } from './components/LibraryView'
 import { NewEntryModal } from './components/NewEntryModal'
-import { PlaceholderView } from './components/PlaceholderView'
 import { Sidebar } from './components/Sidebar'
 import { SkillsView } from './components/SkillsView'
 import { TrashModal } from './components/TrashModal'
@@ -64,6 +67,17 @@ function summarizeQueueAdd(outcomes: QueueAddOutcome[]): string {
   return parts.join(' · ')
 }
 
+function summarizeSync(name: string, result: SyncResult): string {
+  const parts = [
+    result.created + result.updated > 0
+      ? `已同步到 ${name} · 新增 ${result.created} · 更新 ${result.updated}`
+      : `${name} 已是最新（${result.unchanged} 个技能）`
+  ]
+  if (result.skipped > 0) parts.push(`${result.skipped} 个未覆盖`)
+  if (result.failed > 0) parts.push(`${result.failed} 个失败`)
+  return parts.join(' · ')
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null)
   const [appVersion, setAppVersion] = useState('0.1.0')
@@ -79,6 +93,8 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [inboxState, setInboxState] = useState<InboxState>({ inbox: [], queue: [] })
   const [skillsState, setSkillsState] = useState<SkillsState>(EMPTY_SKILLS)
+  /** Connection and sync state of every Agent tool; null until the first read is done. */
+  const [agentsState, setAgentsState] = useState<AgentsState | null>(null)
   /** Files hidden by a pending discard; they are deleted for good once the 5 seconds run out. */
   const [hiddenInbox, setHiddenInbox] = useState<string[]>([])
   const [hiddenQueue, setHiddenQueue] = useState<string[]>([])
@@ -179,6 +195,24 @@ export function App() {
     if (view !== 'skills') return
     void refreshSkills()
   }, [refreshSkills, view])
+
+  const refreshAgents = useCallback(async () => {
+    try {
+      const next = await window.forgeApi.getAgentsState()
+      setAgentsState((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+    } catch {
+      // Keep the last known state; the next refresh or the manual button will retry.
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshAgents()
+  }, [refreshAgents])
+
+  useEffect(() => {
+    if (view !== 'agents') return
+    void refreshAgents()
+  }, [refreshAgents, view])
 
   useEffect(() => {
     // Dropping a file anywhere on the window must never navigate the app to that file.
@@ -599,12 +633,83 @@ export function App() {
     }
   }, [showToast])
 
+  const handleSyncAgent = useCallback(
+    async (id: AgentId): Promise<SyncResult | null> => {
+      try {
+        const res = await window.forgeApi.syncAgentSkills(id)
+        setAgentsState(res.state)
+        const name = res.state.agents.find((agent) => agent.id === id)?.name ?? 'Agent'
+        showToast(summarizeSync(name, res.result))
+        return res.result
+      } catch (err) {
+        await refreshAgents()
+        showToast(toUserMessage(err, '同步失败，请重试'))
+        return null
+      }
+    },
+    [refreshAgents, showToast]
+  )
+
+  const handleExportAgent = useCallback(
+    async (id: AgentId): Promise<SyncResult | null> => {
+      try {
+        const res = await window.forgeApi.exportAgentSkills(id)
+        if (res.cancelled || !res.result || !res.state) return null
+        setAgentsState(res.state)
+        showToast(`已导出技能包（${res.result.created} 个技能）`)
+        return res.result
+      } catch (err) {
+        showToast(toUserMessage(err, '导出失败，请重试'))
+        return null
+      }
+    },
+    [showToast]
+  )
+
+  const handleChooseAgentDir = useCallback(
+    async (id: AgentId): Promise<void> => {
+      try {
+        const res = await window.forgeApi.chooseAgentDir(id)
+        if (res.cancelled || !res.state) return
+        setAgentsState(res.state)
+        showToast('已改用你选的目录')
+      } catch (err) {
+        showToast(toUserMessage(err, '更改目录失败，请重试'))
+      }
+    },
+    [showToast]
+  )
+
+  const handleResetAgentDir = useCallback(
+    async (id: AgentId): Promise<void> => {
+      try {
+        const res = await window.forgeApi.resetAgentDir(id)
+        setAgentsState(res.state)
+        showToast('已恢复默认目录')
+      } catch (err) {
+        showToast(toUserMessage(err, '恢复默认目录失败，请重试'))
+      }
+    },
+    [showToast]
+  )
+
+  const handleOpenAgentDir = useCallback(
+    async (id: AgentId): Promise<void> => {
+      try {
+        const res = await window.forgeApi.openAgentDir(id)
+        if (!res.ok) showToast('这个目录还不存在，同步一次就会建好')
+      } catch {
+        showToast('未能打开文件夹')
+      }
+    },
+    [showToast]
+  )
+
   const handleLoadVersion = useCallback(
     (entryId: string, ver: string): Promise<{ found: boolean; entry?: VaultEntry }> =>
       window.forgeApi.getEntryVersion(entryId, ver),
     []
   )
-
   const handleRollback = useCallback(
     async (entryId: string, ver: string): Promise<boolean> => {
       try {
@@ -653,6 +758,7 @@ export function App() {
           totalEntries={entries.length}
           inboxCount={visibleInbox.length}
           skillCount={snapshot?.skillCount ?? 0}
+          agents={agentsState?.agents ?? []}
           appVersion={appVersion}
           onOpenVaultDir={handleOpenVaultDir}
         />
@@ -794,11 +900,19 @@ export function App() {
                 onNotify={showToast}
               />
             ) : (
-              <PlaceholderView
-                view="agents"
-                paths={snapshot.paths}
-                onOpenDir={handleOpenVaultDir}
-                onBackToLibrary={() => setView('library')}
+              <AgentsView
+                state={agentsState ?? { agents: [], skillCount: 0 }}
+                onRefresh={() => {
+                  void refreshAgents()
+                }}
+                onOpenVaultDir={(subDir) => {
+                  void handleOpenVaultDir(subDir)
+                }}
+                onSync={handleSyncAgent}
+                onExport={handleExportAgent}
+                onChooseDir={handleChooseAgentDir}
+                onResetDir={handleResetAgentDir}
+                onOpenDir={handleOpenAgentDir}
               />
             )}
           </div>

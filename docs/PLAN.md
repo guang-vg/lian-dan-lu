@@ -61,7 +61,7 @@
 - [x] T-05 内置「经验管家」核心 Skill 与同专题一键凝练专属 Skill
   你会看到：软件内置标准「经验管家」Skill（指导 Agent 开工前按需检索、完工后自动提交草稿到收件箱）；在「专属 Skill」页，成熟专题可一键凝练为独立标准专属 Skill 并预览全文、管理全部 Skills。
   验收：点击「一键凝练为 Skill」→ 本地 `skills/` 目录生成规范 `SKILL.md` 文件并在列表中展示。
-- [ ] T-06 多 Agent 一键同步（DeepSeek Harness、WorkBuddy 及通用 Agent）
+- [x] T-06 多 Agent 一键同步（DeepSeek Harness、WorkBuddy 及通用 Agent）
   你会看到：在「Agent 与分享」页一键将管家 Skill 与全部专属 Skills 同步到 DeepSeek Harness 技能目录、导出 WorkBuddy 可直接授权/导入的本地包，或一键导出给任意支持本地 Skill 的 Agent，并显示各工具连通状态。
   验收：对目标测试目录执行同步/导出 → 准确生成完整技能与路径指引，页面状态同步更新。
 - [ ] T-07 朋友「能力包」打包与防冲撞拖入拆包

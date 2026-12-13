@@ -1,4 +1,4 @@
-import type { NavView, VaultSubDir } from '@core/types'
+import type { AgentConnection, AgentId, AgentStatus, NavView, VaultSubDir } from '@core/types'
 import { BookIcon, InboxIcon, SearchIcon, ShareIcon, SparkleIcon } from './Icons'
 
 interface TopicItem {
@@ -16,6 +16,8 @@ interface SidebarProps {
   totalEntries: number
   inboxCount: number
   skillCount: number
+  /** Connection state of every Agent tool; empty until the first read is done. */
+  agents: AgentStatus[]
   appVersion: string
   onOpenVaultDir: (subDir?: VaultSubDir) => void
 }
@@ -27,6 +29,18 @@ const NAV_ITEMS: Array<{ key: NavView; label: string }> = [
   { key: 'agents', label: 'Agent 与分享' }
 ]
 
+/** The two tools shown in the footer; the shared directory has no single tool to name. */
+const FOOT_AGENTS: Array<{ id: AgentId; name: string }> = [
+  { id: 'dsh', name: 'DeepSeek Harness' },
+  { id: 'workbuddy', name: 'WorkBuddy' }
+]
+
+const FOOT_STATUS: Record<AgentConnection, string> = {
+  ready: '已连通',
+  installed: '已安装',
+  missing: '未检测到'
+}
+
 export function Sidebar({
   view,
   onSelectView,
@@ -37,6 +51,7 @@ export function Sidebar({
   totalEntries,
   inboxCount,
   skillCount,
+  agents,
   appVersion,
   onOpenVaultDir
 }: SidebarProps) {
@@ -113,20 +128,20 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-foot">
-        <div className="agent-line">
-          <span>
-            <i className="live-dot off" />
-            DeepSeek Harness
-          </span>
-          <span className="mono agent-status">待接入</span>
-        </div>
-        <div className="agent-line">
-          <span>
-            <i className="live-dot off" />
-            WorkBuddy
-          </span>
-          <span className="mono agent-status">待接入</span>
-        </div>
+        {FOOT_AGENTS.map((foot) => {
+          const agent = agents.find((item) => item.id === foot.id)
+          return (
+            <div className="agent-line" key={foot.id}>
+              <span>
+                <i className={`live-dot ${agent?.connection === 'ready' ? '' : 'off'}`} />
+                {foot.name}
+              </span>
+              <span className="mono agent-status">
+                {agent ? FOOT_STATUS[agent.connection] : '待检测'}
+              </span>
+            </div>
+          )
+        })}
         <div className="foot-actions">
           <button type="button" className="subtle-btn" onClick={() => onOpenVaultDir('root')}>
             打开经验目录

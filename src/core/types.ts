@@ -75,6 +75,8 @@ export type RestoreResult =
 export interface VaultSettings {
   backupReminderInterval: number
   mirrorPrefix: string
+  /** Skill directory the user picked for an Agent instead of its default one. */
+  agentDirs: Partial<Record<AgentId, string>>
 }
 
 export interface VaultMeta {
@@ -95,6 +97,8 @@ export interface VaultPaths {
   queueDir: string
   trashDir: string
   skillsDir: string
+  /** Older copies of skills that were refreshed inside an Agent's skill directory. */
+  syncBackupDir: string
 }
 
 export interface VaultSnapshot {
@@ -261,4 +265,67 @@ export interface SkillsState {
   skills: SkillSummary[]
   topics: TopicReadiness[]
   minEntries: number
+}
+
+/* ── 多 Agent 一键同步 ──────────────────────────────────────────────────── */
+
+export type AgentId = 'dsh' | 'workbuddy' | 'shared'
+
+/** `ready`: the skill directory is there; `installed`: the tool is there, its skill directory is not; `missing`: neither. */
+export type AgentConnection = 'ready' | 'installed' | 'missing'
+
+export type SyncMode = 'sync' | 'export'
+
+/** What happened to one file of one skill while syncing or exporting. */
+export interface SyncFileOutcome {
+  /** Folder name of the skill. */
+  skill: string
+  /** Path inside the skill folder, for example `SKILL.md`. */
+  file: string
+  status: 'created' | 'updated' | 'unchanged' | 'skipped' | 'failed'
+  reason?: string
+  path: string
+  /** Where the previous version was parked before the file was refreshed. */
+  backupPath?: string
+}
+
+export interface SyncResult {
+  mode: SyncMode
+  /** Directory the skills were written into (the new package folder for an export). */
+  targetDir: string
+  outcomes: SyncFileOutcome[]
+  created: number
+  updated: number
+  unchanged: number
+  skipped: number
+  failed: number
+  /** How many skills of the vault this run looked at. */
+  skills: number
+  /** Plain-language next steps for the user. */
+  guide: string[]
+}
+
+export interface AgentStatus {
+  id: AgentId
+  name: string
+  blurb: string
+  /** Directory a sync writes into. */
+  dir: string
+  defaultDir: string
+  /** True when the user picked another directory than the default one. */
+  custom: boolean
+  connection: AgentConnection
+  /** Skills in the vault. */
+  total: number
+  /** Skills that are already identical in the target directory. */
+  inPlace: number
+  /** Skills a sync would add or refresh. */
+  outdated: number
+  /** Skills that exist in the target with different content and are never overwritten. */
+  blocked: number
+}
+
+export interface AgentsState {
+  agents: AgentStatus[]
+  skillCount: number
 }

@@ -1,4 +1,6 @@
 import type {
+  AgentId,
+  AgentsState,
   EntryDraft,
   EntryPatch,
   GenerateRequest,
@@ -11,6 +13,7 @@ import type {
   SaveFileResponse,
   SkillDetail,
   SkillsState,
+  SyncResult,
   TrashRecord,
   VaultEntry,
   VaultSnapshot,
@@ -94,6 +97,26 @@ export interface RestoreCoreSkillResult {
   snapshot: VaultSnapshot
 }
 
+export interface SyncAgentResult {
+  result: SyncResult
+  state: AgentsState
+}
+
+export interface ExportAgentResult {
+  cancelled: boolean
+  result?: SyncResult
+  state?: AgentsState
+}
+
+export interface ChooseAgentDirResult {
+  cancelled: boolean
+  state?: AgentsState
+}
+
+export interface ResetAgentDirResult {
+  state: AgentsState
+}
+
 export interface PurgeRequest {
   inbox: string[]
   queue: string[]
@@ -131,6 +154,12 @@ export interface ForgeApi {
   condenseTopicSkill: (topic: string) => Promise<CondenseSkillResult>
   deleteSkill: (slug: string) => Promise<DeleteSkillResult>
   restoreCoreSkill: () => Promise<RestoreCoreSkillResult>
+  getAgentsState: () => Promise<AgentsState>
+  syncAgentSkills: (id: AgentId) => Promise<SyncAgentResult>
+  exportAgentSkills: (id: AgentId) => Promise<ExportAgentResult>
+  chooseAgentDir: (id: AgentId) => Promise<ChooseAgentDirResult>
+  resetAgentDir: (id: AgentId) => Promise<ResetAgentDirResult>
+  openAgentDir: (id: AgentId) => Promise<{ ok: boolean }>
   /** Real paths of files the user dropped onto the window. */
   getDroppedPaths: (files: File[]) => string[]
   /** Subscribe to "the inbox or queue folder changed on disk"; returns an unsubscribe function. */

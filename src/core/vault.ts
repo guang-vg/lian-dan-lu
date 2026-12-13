@@ -2,7 +2,17 @@ import { randomBytes } from 'crypto'
 import { constants } from 'fs'
 import type { Dirent } from 'fs'
 import { copyFile, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from 'fs/promises'
-import { basename, isAbsolute, join } from 'path'
+import { basename, dirname, isAbsolute, join } from 'path'
+import {
+  AGENT_DEFINITIONS,
+  buildGuide,
+  classifySkillOutcomes,
+  defaultAgentDir,
+  exportSkillPackage,
+  inspectSync,
+  isAgentId,
+  syncSkillsToDir
+} from './agents'
 import {
   applyEntryPatch,
   buildEntryFromDraft,
@@ -29,6 +39,10 @@ import {
 } from './skills'
 import { collectUnfilledVars, renderTemplateText, validateTemplateVars } from './template'
 import type {
+  AgentConnection,
+  AgentId,
+  AgentStatus,
+  AgentsState,
   GenerateResult,
   InboxItem,
   InboxState,
@@ -38,6 +52,7 @@ import type {
   SkillDetail,
   SkillSummary,
   SkillsState,
+  SyncResult,
   TemplateVar,
   TrashRecord,
   VaultEntry,
@@ -69,9 +84,21 @@ const DEFAULT_META = (now: string): VaultMeta => ({
   updatedAt: now,
   settings: {
     backupReminderInterval: 10,
-    mirrorPrefix: ''
+    mirrorPrefix: '',
+    agentDirs: {}
   }
 })
+
+/** Keep only the skill directories the user really picked: a known Agent and an absolute path. */
+function readAgentDirs(value: unknown): Partial<Record<AgentId, string>> {
+  const dirs: Partial<Record<AgentId, string>> = {}
+  if (!value || typeof value !== 'object') return dirs
+  for (const def of AGENT_DEFINITIONS) {
+    const dir = (value as Record<string, unknown>)[def.id]
+    if (typeof dir === 'string' && isAbsolute(dir)) dirs[def.id] = dir
+  }
+  return dirs
+}
 
 /** Resolve all canonical subdirectories and metadata file path inside the open vault root. */
 export function resolveVaultPaths(rootDir: string): VaultPaths {
@@ -84,7 +111,8 @@ export function resolveVaultPaths(rootDir: string): VaultPaths {
     inboxDir: join(rootDir, 'inbox'),
     queueDir: join(rootDir, 'queue'),
     trashDir: join(rootDir, 'trash'),
-    skillsDir: join(rootDir, 'skills')
+    skillsDir: join(rootDir, 'skills'),
+    syncBackupDir: join(rootDir, 'sync-backup')
   }
 }
 
@@ -140,7 +168,8 @@ async function readMetaSafely(metaFile: string): Promise<VaultMeta | null> {
         mirrorPrefix:
           typeof parsed.settings?.mirrorPrefix === 'string'
             ? parsed.settings.mirrorPrefix
-            : base.settings.mirrorPrefix
+            : base.settings.mirrorPrefix,
+        agentDirs: readAgentDirs(parsed.settings?.agentDirs)
       }
     }
   } catch {
@@ -1178,4 +1207,168 @@ async function restoreCoreSkillUnlocked(rootDir: string): Promise<SkillDetail> {
 
 export function restoreCoreSkill(rootDir: string): Promise<SkillDetail> {
   return serialize(() => restoreCoreSkillUnlocked(rootDir))
+}
+
+/* ── 多 Agent 一键同步：把管家 Skill 与专属 Skills 送到 Agent 的技能目录 ───── */
+
+export interface AgentEnv {
+  /** The user's home directory; the default skill directories are resolved from it. */
+  home: string
+  env?: Record<string, string | undefined>
+}
+
+async function isDirectory(targetPath: string): Promise<boolean> {
+  try {
+    return (await stat(targetPath)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** The stored metadata, or a fresh one that never re-seeds the starter entries. */
+async function readMetaOrDefault(paths: VaultPaths): Promise<VaultMeta> {
+  const meta = await readMetaSafely(paths.metaFile)
+  return meta ?? { ...DEFAULT_META(new Date().toISOString()), seeded: true }
+}
+
+async function buildAgentsStateUnlocked(
+  rootDir: string,
+  env: AgentEnv
+): Promise<AgentsState> {
+  const paths = resolveVaultPaths(rootDir)
+  const meta = await readMetaOrDefault(paths)
+
+  const agents: AgentStatus[] = await Promise.all(
+    AGENT_DEFINITIONS.map(async (def) => {
+      const defaultDir = defaultAgentDir(def.id, env.home, env.env)
+      const custom = meta.settings.agentDirs[def.id]
+      const dir = custom ?? defaultDir
+      const connection: AgentConnection = (await isDirectory(dir))
+        ? 'ready'
+        : !custom && (await isDirectory(dirname(defaultDir)))
+          ? 'installed'
+          : 'missing'
+      const counts = classifySkillOutcomes(await inspectSync(paths.skillsDir, dir))
+      return {
+        id: def.id,
+        name: def.name,
+        blurb: def.blurb,
+        dir,
+        defaultDir,
+        custom: custom !== undefined,
+        connection,
+        total: counts.inPlace + counts.outdated + counts.blocked,
+        ...counts
+      }
+    })
+  )
+
+  return { agents, skillCount: agents[0]?.total ?? 0 }
+}
+
+/** Which Agent tools are reachable on this machine and how far each directory is in sync. */
+export function readAgentsState(rootDir: string, env: AgentEnv): Promise<AgentsState> {
+  return serialize(() => buildAgentsStateUnlocked(rootDir, env))
+}
+
+async function writeAgentDirs(
+  paths: VaultPaths,
+  id: AgentId,
+  dir: string | null
+): Promise<void> {
+  const meta = await readMetaOrDefault(paths)
+  const agentDirs = { ...meta.settings.agentDirs }
+  if (dir === null) delete agentDirs[id]
+  else agentDirs[id] = dir
+  meta.settings.agentDirs = agentDirs
+  meta.updatedAt = new Date().toISOString()
+  await writeJsonUtf8(paths.metaFile, meta)
+}
+
+/** Remember a skill directory the user picked for one Agent instead of its default one. */
+async function setAgentDirUnlocked(
+  rootDir: string,
+  id: unknown,
+  dir: unknown,
+  env: AgentEnv
+): Promise<AgentsState> {
+  if (!isAgentId(id)) throw new Error('未知的 Agent')
+  if (typeof dir !== 'string' || !isAbsolute(dir)) throw new Error('请选择有效的目录')
+  await writeAgentDirs(resolveVaultPaths(rootDir), id, dir)
+  return buildAgentsStateUnlocked(rootDir, env)
+}
+
+export function setAgentDir(
+  rootDir: string,
+  id: unknown,
+  dir: unknown,
+  env: AgentEnv
+): Promise<AgentsState> {
+  return serialize(() => setAgentDirUnlocked(rootDir, id, dir, env))
+}
+
+/** Go back to the default skill directory of one Agent. */
+async function resetAgentDirUnlocked(
+  rootDir: string,
+  id: unknown,
+  env: AgentEnv
+): Promise<AgentsState> {
+  if (!isAgentId(id)) throw new Error('未知的 Agent')
+  await writeAgentDirs(resolveVaultPaths(rootDir), id, null)
+  return buildAgentsStateUnlocked(rootDir, env)
+}
+
+export function resetAgentDir(rootDir: string, id: unknown, env: AgentEnv): Promise<AgentsState> {
+  return serialize(() => resetAgentDirUnlocked(rootDir, id, env))
+}
+
+/** Copy every skill of the vault into the skill directory of one Agent. */
+async function syncAgentSkillsUnlocked(
+  rootDir: string,
+  id: unknown,
+  env: AgentEnv
+): Promise<{ result: SyncResult; state: AgentsState }> {
+  if (!isAgentId(id)) throw new Error('未知的 Agent')
+  const paths = resolveVaultPaths(rootDir)
+  const meta = await readMetaOrDefault(paths)
+  const dir = meta.settings.agentDirs[id] ?? defaultAgentDir(id, env.home, env.env)
+  const result = await syncSkillsToDir(paths.skillsDir, dir, {
+    backupRoot: join(paths.syncBackupDir, id)
+  })
+  result.guide = buildGuide(id, result)
+  return { result, state: await buildAgentsStateUnlocked(rootDir, env) }
+}
+
+export function syncAgentSkills(
+  rootDir: string,
+  id: unknown,
+  env: AgentEnv
+): Promise<{ result: SyncResult; state: AgentsState }> {
+  return serialize(() => syncAgentSkillsUnlocked(rootDir, id, env))
+}
+
+/** Export every skill of the vault as a local package inside a directory the user chose. */
+async function exportAgentSkillsUnlocked(
+  rootDir: string,
+  id: unknown,
+  parentDir: unknown,
+  env: AgentEnv
+): Promise<{ result: SyncResult; state: AgentsState }> {
+  if (!isAgentId(id)) throw new Error('未知的 Agent')
+  if (typeof parentDir !== 'string' || !isAbsolute(parentDir)) {
+    throw new Error('请选择有效的导出位置')
+  }
+  const paths = resolveVaultPaths(rootDir)
+  const result = await exportSkillPackage(paths.skillsDir, parentDir)
+  result.guide = buildGuide(id, result)
+  return { result, state: await buildAgentsStateUnlocked(rootDir, env) }
+}
+
+export function exportAgentSkills(
+  rootDir: string,
+  id: unknown,
+  parentDir: unknown,
+  env: AgentEnv
+): Promise<{ result: SyncResult; state: AgentsState }> {
+  return serialize(() => exportAgentSkillsUnlocked(rootDir, id, parentDir, env))
 }
