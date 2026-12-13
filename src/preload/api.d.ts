@@ -1,7 +1,12 @@
 import type {
   EntryDraft,
   EntryPatch,
+  GenerateRequest,
+  GenerateResponse,
   RestoreResult,
+  ReuseResponse,
+  SaveFileRequest,
+  SaveFileResponse,
   TrashRecord,
   VaultEntry,
   VaultSnapshot,
@@ -37,6 +42,10 @@ export interface ForgeApi {
   updateEntry: (id: string, patch: EntryPatch) => Promise<UpdateEntryResult>
   deleteEntry: (id: string) => Promise<DeleteEntryResult>
   restoreEntry: (id: string) => Promise<RestoreEntryResult>
+  generateTemplate: (request: GenerateRequest) => Promise<GenerateResponse>
+  saveTemplateFile: (request: SaveFileRequest) => Promise<SaveFileResponse>
+  recordTemplateReuse: (entryId: string) => Promise<ReuseResponse>
+  openDirectory: (targetPath: string) => Promise<{ ok: boolean }>
 }
 
 declare global {

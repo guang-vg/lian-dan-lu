@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { EntryDraft, EntryPatch, VaultSubDir } from '../core/types'
+import type {
+  EntryDraft,
+  EntryPatch,
+  GenerateRequest,
+  SaveFileRequest,
+  VaultSubDir
+} from '../core/types'
 import type { ForgeApi } from './api'
 
 const forgeApi: ForgeApi = {
@@ -9,7 +15,11 @@ const forgeApi: ForgeApi = {
   createEntry: (draft: EntryDraft) => ipcRenderer.invoke('vault:createEntry', draft),
   updateEntry: (id: string, patch: EntryPatch) => ipcRenderer.invoke('vault:updateEntry', id, patch),
   deleteEntry: (id: string) => ipcRenderer.invoke('vault:deleteEntry', id),
-  restoreEntry: (id: string) => ipcRenderer.invoke('vault:restoreEntry', id)
+  restoreEntry: (id: string) => ipcRenderer.invoke('vault:restoreEntry', id),
+  generateTemplate: (request: GenerateRequest) => ipcRenderer.invoke('template:generate', request),
+  saveTemplateFile: (request: SaveFileRequest) => ipcRenderer.invoke('template:saveFile', request),
+  recordTemplateReuse: (entryId: string) => ipcRenderer.invoke('template:recordReuse', entryId),
+  openDirectory: (targetPath: string) => ipcRenderer.invoke('app:openDirectory', targetPath)
 }
 
 if (process.contextIsolated) {

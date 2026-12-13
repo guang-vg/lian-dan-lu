@@ -1,4 +1,5 @@
 import type { EntryDraft, EntryKind, EntryPatch, VaultEntry } from './types'
+import { validateTemplateVars } from './template'
 
 export const DEFAULT_TOPIC = '日常沉淀'
 
@@ -185,6 +186,13 @@ export function applyEntryPatch(
   if (raw.outdated !== undefined) {
     if (typeof raw.outdated !== 'boolean') return reject('失效标记无效')
     next.outdated = raw.outdated
+  }
+
+  if (raw.vars !== undefined) {
+    const validated = validateTemplateVars(raw.vars)
+    if (!validated.ok) return reject(validated.error)
+    if (validated.vars.length > 0) next.vars = validated.vars
+    else delete next.vars
   }
 
   if (raw.body !== undefined) {

@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { filterEntries, getKindInfo } from '@core/format'
-import type { EntryKind, EntryPatch, VaultEntry } from '@core/types'
+import type {
+  EntryKind,
+  EntryPatch,
+  GenerateResponse,
+  SaveFileResponse,
+  TemplateVar,
+  VaultEntry
+} from '@core/types'
 import { EntryDetail } from './EntryDetail'
 import { SearchIcon } from './Icons'
 
@@ -17,8 +24,17 @@ interface LibraryViewProps {
   topics: string[]
   onNewEntry: () => void
   onUpdateEntry: (id: string, patch: EntryPatch) => Promise<boolean>
+  onSaveVars: (id: string, vars: TemplateVar[]) => Promise<boolean>
   onToggleOutdated: (entry: VaultEntry) => void
   onDeleteEntry: (entry: VaultEntry) => void
+  onRecordReuse: (entryId: string) => void
+  onGenerate: (entryId: string, vars: TemplateVar[]) => Promise<GenerateResponse>
+  onSaveFile: (
+    entryId: string,
+    fileIndex: number | undefined,
+    vars: TemplateVar[]
+  ) => Promise<SaveFileResponse>
+  onOpenDirectory: (targetPath: string) => void
   onOpenVaultDir: () => void
   onNotify: (msg: string) => void
 }
@@ -43,8 +59,13 @@ export function LibraryView({
   topics,
   onNewEntry,
   onUpdateEntry,
+  onSaveVars,
   onToggleOutdated,
   onDeleteEntry,
+  onRecordReuse,
+  onGenerate,
+  onSaveFile,
+  onOpenDirectory,
   onOpenVaultDir,
   onNotify
 }: LibraryViewProps) {
@@ -199,8 +220,13 @@ export function LibraryView({
         topics={topics}
         onNotify={onNotify}
         onUpdateEntry={onUpdateEntry}
+        onSaveVars={onSaveVars}
         onToggleOutdated={onToggleOutdated}
         onDeleteEntry={onDeleteEntry}
+        onRecordReuse={onRecordReuse}
+        onGenerate={onGenerate}
+        onSaveFile={onSaveFile}
+        onOpenDirectory={onOpenDirectory}
       />
     </div>
   )

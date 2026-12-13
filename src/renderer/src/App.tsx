@@ -5,7 +5,10 @@ import type {
   EntryDraft,
   EntryKind,
   EntryPatch,
+  GenerateResponse,
   NavView,
+  SaveFileResponse,
+  TemplateVar,
   VaultEntry,
   VaultSnapshot,
   VaultSubDir
@@ -169,6 +172,73 @@ export function App() {
       }
     },
     [revealEntry, showToast]
+  )
+
+  const handleSaveVars = useCallback(
+    async (id: string, vars: TemplateVar[]): Promise<boolean> => {
+      try {
+        const { snapshot: next } = await window.forgeApi.updateEntry(id, { vars })
+        setSnapshot(next)
+        return true
+      } catch (err) {
+        showToast(toUserMessage(err, '填空保存失败，请重试'))
+        return false
+      }
+    },
+    [showToast]
+  )
+
+  const handleRecordReuse = useCallback(async (id: string) => {
+    try {
+      const { snapshot: next } = await window.forgeApi.recordTemplateReuse(id)
+      setSnapshot(next)
+    } catch {
+      // Counting a reuse is best effort; it must never interrupt what the user is doing.
+    }
+  }, [])
+
+  const handleGenerate = useCallback(
+    async (id: string, vars: TemplateVar[]): Promise<GenerateResponse> => {
+      try {
+        const res = await window.forgeApi.generateTemplate({ entryId: id, vars })
+        if (!res.cancelled && res.snapshot) setSnapshot(res.snapshot)
+        return res
+      } catch (err) {
+        showToast(toUserMessage(err, '生成失败，请重试'))
+        return { cancelled: true }
+      }
+    },
+    [showToast]
+  )
+
+  const handleSaveFile = useCallback(
+    async (
+      id: string,
+      fileIndex: number | undefined,
+      vars: TemplateVar[]
+    ): Promise<SaveFileResponse> => {
+      try {
+        const res = await window.forgeApi.saveTemplateFile({ entryId: id, fileIndex, vars })
+        if (!res.cancelled && res.snapshot) setSnapshot(res.snapshot)
+        return res
+      } catch (err) {
+        showToast(toUserMessage(err, '保存失败，请重试'))
+        return { cancelled: true }
+      }
+    },
+    [showToast]
+  )
+
+  const handleOpenDirectory = useCallback(
+    async (targetPath: string) => {
+      try {
+        const res = await window.forgeApi.openDirectory(targetPath)
+        if (!res.ok) showToast('未能打开文件夹，请确认它还在原位置')
+      } catch {
+        showToast('未能打开文件夹')
+      }
+    },
+    [showToast]
   )
 
   const handleToggleOutdated = useCallback(
@@ -340,11 +410,20 @@ export function App() {
                 topics={topicNames}
                 onNewEntry={() => setNewOpen(true)}
                 onUpdateEntry={handleUpdate}
+                onSaveVars={handleSaveVars}
                 onToggleOutdated={(entry) => {
                   void handleToggleOutdated(entry)
                 }}
                 onDeleteEntry={(entry) => {
                   void handleDelete(entry)
+                }}
+                onRecordReuse={(entryId) => {
+                  void handleRecordReuse(entryId)
+                }}
+                onGenerate={handleGenerate}
+                onSaveFile={handleSaveFile}
+                onOpenDirectory={(targetPath) => {
+                  void handleOpenDirectory(targetPath)
                 }}
                 onOpenVaultDir={() => handleOpenVaultDir('root')}
                 onNotify={showToast}

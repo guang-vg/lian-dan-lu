@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
-import { join } from 'path'
+import { basename, isAbsolute, join } from 'path'
 import {
   applyEntryPatch,
   buildEntryFromDraft,
@@ -8,9 +8,13 @@ import {
   validateEntryDraft
 } from './entryEdit'
 import { entryToMarkdown } from './format'
+import { describeFsError, generateTemplateFiles, writeSingleFile } from './generate'
 import { createStarterEntries } from './seed'
+import { collectUnfilledVars, renderTemplateText, validateTemplateVars } from './template'
 import type {
+  GenerateResult,
   RestoreResult,
+  TemplateVar,
   TrashRecord,
   VaultEntry,
   VaultMeta,
@@ -18,6 +22,21 @@ import type {
   VaultSnapshot,
   VaultSubDir
 } from './types'
+
+let vaultQueue: Promise<unknown> = Promise.resolve()
+
+/**
+ * Run vault reads and writes one at a time. Overlapping operations (for example saving a
+ * variable while a copy or a generation is in flight) can never interleave or lose a count.
+ */
+function serialize<T>(task: () => Promise<T>): Promise<T> {
+  const run = vaultQueue.then(task, task)
+  vaultQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
 
 const DEFAULT_META = (now: string): VaultMeta => ({
   schemaVersion: 1,
@@ -245,7 +264,7 @@ async function countSkills(skillsDir: string): Promise<number> {
  * Ensure the open local vault folder structure exists, seed 3 starter entries on first run
  * without ever overwriting existing user data, and return the current vault snapshot.
  */
-export async function ensureVaultInitialized(rootDir: string): Promise<VaultSnapshot> {
+async function ensureVaultUnlocked(rootDir: string): Promise<VaultSnapshot> {
   const paths = resolveVaultPaths(rootDir)
 
   await Promise.all([
@@ -302,7 +321,7 @@ export async function ensureVaultInitialized(rootDir: string): Promise<VaultSnap
 }
 
 /** Create a new entry from validated form input and persist it to the open vault. */
-export async function createEntry(rootDir: string, draftInput: unknown): Promise<VaultEntry> {
+async function createEntryUnlocked(rootDir: string, draftInput: unknown): Promise<VaultEntry> {
   const paths = resolveVaultPaths(rootDir)
   const { ok, errors, draft } = validateEntryDraft(draftInput)
   if (!ok) throw new Error(Object.values(errors)[0] ?? '输入无效')
@@ -319,7 +338,7 @@ export async function createEntry(rootDir: string, draftInput: unknown): Promise
 }
 
 /** Apply a partial edit to an existing entry; a no-op save writes nothing. */
-export async function updateEntry(
+async function updateEntryUnlocked(
   rootDir: string,
   id: string,
   patch: unknown
@@ -336,7 +355,7 @@ export async function updateEntry(
 }
 
 /** Move an entry out of the library into the trash folder; its history snapshots are kept for restore. */
-export async function moveEntryToTrash(rootDir: string, id: string): Promise<TrashRecord> {
+async function moveEntryToTrashUnlocked(rootDir: string, id: string): Promise<TrashRecord> {
   if (!isSafeEntryId(id)) throw new Error('条目编号无效')
   const paths = resolveVaultPaths(rootDir)
   const entry = await readEntryFromDisk(paths, id)
@@ -352,7 +371,7 @@ export async function moveEntryToTrash(rootDir: string, id: string): Promise<Tra
 }
 
 /** Restore a trashed entry; never overwrites an entry that already exists in the library. */
-export async function restoreEntryFromTrash(rootDir: string, id: string): Promise<RestoreResult> {
+async function restoreEntryFromTrashUnlocked(rootDir: string, id: string): Promise<RestoreResult> {
   if (!isSafeEntryId(id)) throw new Error('条目编号无效')
   const paths = resolveVaultPaths(rootDir)
 
@@ -369,4 +388,195 @@ export async function restoreEntryFromTrash(rootDir: string, id: string): Promis
   await writeEntryFiles(paths, record.entry)
   await removeIfExists(join(paths.trashDir, `${id}.json`))
   return { ok: true, entry: record.entry }
+}
+
+export function ensureVaultInitialized(rootDir: string): Promise<VaultSnapshot> {
+  return serialize(() => ensureVaultUnlocked(rootDir))
+}
+
+export function createEntry(rootDir: string, draftInput: unknown): Promise<VaultEntry> {
+  return serialize(() => createEntryUnlocked(rootDir, draftInput))
+}
+
+export function updateEntry(
+  rootDir: string,
+  id: string,
+  patch: unknown
+): Promise<{ entry: VaultEntry; changed: boolean }> {
+  return serialize(() => updateEntryUnlocked(rootDir, id, patch))
+}
+
+export function moveEntryToTrash(rootDir: string, id: string): Promise<TrashRecord> {
+  return serialize(() => moveEntryToTrashUnlocked(rootDir, id))
+}
+
+export function restoreEntryFromTrash(rootDir: string, id: string): Promise<RestoreResult> {
+  return serialize(() => restoreEntryFromTrashUnlocked(rootDir, id))
+}
+
+function nextHits(entry: VaultEntry): number {
+  const current = Number.isFinite(entry.hits) ? Math.max(0, Math.floor(entry.hits)) : 0
+  return current + 1
+}
+
+/** Use the variables sent by the UI when present, otherwise the ones stored in the entry. */
+function resolveEntryVars(entry: VaultEntry, varsInput: unknown): TemplateVar[] {
+  if (varsInput === undefined || varsInput === null) return entry.vars ?? []
+  const validated = validateTemplateVars(varsInput)
+  if (!validated.ok) throw new Error(validated.error)
+  return validated.vars
+}
+
+/** Persist the latest fill-in values and, when the template was really reused, count one more reuse. */
+async function withVarsAndReuse(
+  paths: VaultPaths,
+  current: VaultEntry,
+  vars: TemplateVar[],
+  countReuse: boolean
+): Promise<VaultEntry> {
+  let next = current
+
+  if (JSON.stringify(current.vars ?? []) !== JSON.stringify(vars)) {
+    const patched = applyEntryPatch(current, { vars })
+    if (!patched.ok || !patched.entry) throw new Error(patched.error ?? '填空变量无效')
+    next = patched.entry
+  }
+
+  if (countReuse) next = { ...next, hits: nextHits(next) }
+  if (next !== current) await writeEntryFiles(paths, next)
+  return next
+}
+
+/** Count one more reuse of an entry (for example after copying its content) without touching its update date. */
+async function recordEntryReuseUnlocked(rootDir: string, id: string): Promise<VaultEntry> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const paths = resolveVaultPaths(rootDir)
+  const current = await readEntryFromDisk(paths, id)
+  if (!current) throw new Error('条目不存在或已被删除')
+
+  const next: VaultEntry = { ...current, hits: nextHits(current) }
+  await writeEntryFiles(paths, next)
+  return next
+}
+
+export function recordEntryReuse(rootDir: string, id: string): Promise<VaultEntry> {
+  return serialize(() => recordEntryReuseUnlocked(rootDir, id))
+}
+
+/** Read one entry of the library; throws a user-facing message when it does not exist. */
+async function readEntryUnlocked(rootDir: string, id: string): Promise<VaultEntry> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const entry = await readEntryFromDisk(resolveVaultPaths(rootDir), id)
+  if (!entry) throw new Error('条目不存在或已被删除')
+  return entry
+}
+
+export function readEntry(rootDir: string, id: string): Promise<VaultEntry> {
+  return serialize(() => readEntryUnlocked(rootDir, id))
+}
+
+export interface SavedFileResult {
+  path: string
+  fileName: string
+  unfilled: string[]
+  entry: VaultEntry
+}
+
+export interface SaveEntryFileOptions {
+  fileIndex?: unknown
+  vars?: unknown
+  targetPath: unknown
+}
+
+/**
+ * Save one rendered segment of an entry (its body, or one file of a multi-file template) to a
+ * path the user confirmed, remembering the latest fill-in values and counting one reuse.
+ */
+async function saveEntryFileUnlocked(
+  rootDir: string,
+  id: string,
+  options: SaveEntryFileOptions
+): Promise<SavedFileResult> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const { fileIndex, vars: varsInput, targetPath } = options
+  if (typeof targetPath !== 'string' || !isAbsolute(targetPath)) {
+    throw new Error('请选择有效的保存位置')
+  }
+
+  const paths = resolveVaultPaths(rootDir)
+  const current = await readEntryFromDisk(paths, id)
+  if (!current) throw new Error('条目不存在或已被删除')
+
+  const files = current.files ?? []
+  let source: string
+  if (files.length > 0) {
+    if (!Number.isInteger(fileIndex) || Number(fileIndex) < 0 || Number(fileIndex) >= files.length) {
+      throw new Error('要保存的文件不存在')
+    }
+    source = files[Number(fileIndex)].content
+  } else {
+    source = current.body ?? ''
+    if (!source.trim()) throw new Error('这条经验没有可保存的内容')
+  }
+
+  const vars = resolveEntryVars(current, varsInput)
+  try {
+    await writeSingleFile(targetPath, renderTemplateText(source, vars))
+  } catch (err) {
+    throw new Error(`保存失败：${describeFsError(err)}`)
+  }
+
+  const entry = await withVarsAndReuse(paths, current, vars, true)
+  return {
+    path: targetPath,
+    fileName: basename(targetPath),
+    unfilled: collectUnfilledVars([source], vars),
+    entry
+  }
+}
+
+export function saveEntryFile(
+  rootDir: string,
+  id: string,
+  options: SaveEntryFileOptions
+): Promise<SavedFileResult> {
+  return serialize(() => saveEntryFileUnlocked(rootDir, id, options))
+}
+
+/**
+ * Generate every file of a multi-file template into a user-chosen directory with the given
+ * fill-in values. Existing files are never overwritten; a reuse is counted only when at least
+ * one file was really created.
+ */
+async function generateEntryFilesUnlocked(
+  rootDir: string,
+  id: string,
+  varsInput: unknown,
+  targetDir: unknown
+): Promise<{ result: GenerateResult; entry: VaultEntry }> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  if (typeof targetDir !== 'string' || !isAbsolute(targetDir)) {
+    throw new Error('请选择有效的生成目录')
+  }
+
+  const paths = resolveVaultPaths(rootDir)
+  const current = await readEntryFromDisk(paths, id)
+  if (!current) throw new Error('条目不存在或已被删除')
+
+  const files = current.files ?? []
+  if (files.length === 0) throw new Error('这条经验不是多文件模板，请改用「保存文件」')
+
+  const vars = resolveEntryVars(current, varsInput)
+  const result = await generateTemplateFiles(targetDir, files, vars)
+  const entry = await withVarsAndReuse(paths, current, vars, result.created > 0)
+  return { result, entry }
+}
+
+export function generateEntryFiles(
+  rootDir: string,
+  id: string,
+  varsInput: unknown,
+  targetDir: unknown
+): Promise<{ result: GenerateResult; entry: VaultEntry }> {
+  return serialize(() => generateEntryFilesUnlocked(rootDir, id, varsInput, targetDir))
 }

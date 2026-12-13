@@ -1,13 +1,20 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
-import { join } from 'path'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { stat } from 'fs/promises'
+import { dirname, isAbsolute, join } from 'path'
+import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { isSafeEntryId } from '../core/entryEdit'
+import { suggestSaveFileName } from '../core/template'
 import {
   createEntry,
   ensureVaultInitialized,
+  generateEntryFiles,
   getVaultSubDirPath,
   moveEntryToTrash,
+  readEntry,
+  recordEntryReuse,
   restoreEntryFromTrash,
+  saveEntryFile,
   updateEntry
 } from '../core/vault'
 import type { VaultSubDir } from '../core/types'
@@ -15,9 +22,66 @@ import icon from '../../resources/icon.png?asset'
 
 const ALLOWED_SUBDIRS = new Set<VaultSubDir>(['root', 'inbox', 'skills', 'markdown', 'trash'])
 
+/** Test-only seam: when set, the native pickers are answered with paths inside this directory. */
+const E2E_OUTPUT_DIR = process.env['LIANDANLU_E2E_OUTPUT_DIR']?.trim() || ''
+let lastOutputDir = ''
+
 function requireEntryId(id: unknown): string {
   if (!isSafeEntryId(id)) throw new Error('条目编号无效')
   return id
+}
+
+function requireRequestObject(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('请求内容无效')
+  }
+  return payload as Record<string, unknown>
+}
+
+function readOptionalFileIndex(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Number.isInteger(value) || Number(value) < 0) throw new Error('要保存的文件不存在')
+  return Number(value)
+}
+
+function rememberOutputDir(dir: string): void {
+  if (dir) lastOutputDir = dir
+}
+
+function defaultOutputDir(): string {
+  return lastOutputDir || app.getPath('documents')
+}
+
+async function pickDirectory(parent: BrowserWindow | null, title: string): Promise<string | null> {
+  if (E2E_OUTPUT_DIR) return E2E_OUTPUT_DIR
+  const options: OpenDialogOptions = {
+    title,
+    buttonLabel: '生成到这里',
+    defaultPath: defaultOutputDir(),
+    properties: ['openDirectory', 'createDirectory']
+  }
+  const result = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
+}
+
+async function pickSavePath(
+  parent: BrowserWindow | null,
+  defaultName: string
+): Promise<string | null> {
+  if (E2E_OUTPUT_DIR) return join(E2E_OUTPUT_DIR, defaultName)
+  const options: SaveDialogOptions = {
+    title: '保存文件',
+    buttonLabel: '保存',
+    defaultPath: join(defaultOutputDir(), defaultName)
+  }
+  const result = parent
+    ? await dialog.showSaveDialog(parent, options)
+    : await dialog.showSaveDialog(options)
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
 }
 
 function resolveVaultRoot(): string {
@@ -118,6 +182,60 @@ app.whenReady().then(async () => {
   ipcMain.handle('vault:restoreEntry', async (_, id: unknown) => {
     const result = await restoreEntryFromTrash(vaultRoot, requireEntryId(id))
     return { result, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('template:generate', async (event, payload: unknown) => {
+    const request = requireRequestObject(payload)
+    const entryId = requireEntryId(request.entryId)
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const targetDir = await pickDirectory(parent, '选择生成目录（已有同名文件不会被覆盖）')
+    if (!targetDir) return { cancelled: true }
+
+    const { result, entry } = await generateEntryFiles(vaultRoot, entryId, request.vars, targetDir)
+    rememberOutputDir(targetDir)
+    return { cancelled: false, result, entry, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('template:saveFile', async (event, payload: unknown) => {
+    const request = requireRequestObject(payload)
+    const entryId = requireEntryId(request.entryId)
+    const fileIndex = readOptionalFileIndex(request.fileIndex)
+    const entry = await readEntry(vaultRoot, entryId)
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const targetPath = await pickSavePath(parent, suggestSaveFileName(entry, fileIndex))
+    if (!targetPath) return { cancelled: true }
+
+    const saved = await saveEntryFile(vaultRoot, entryId, {
+      fileIndex,
+      vars: request.vars,
+      targetPath
+    })
+    rememberOutputDir(dirname(targetPath))
+    return {
+      cancelled: false,
+      path: saved.path,
+      dir: dirname(targetPath),
+      fileName: saved.fileName,
+      unfilled: saved.unfilled,
+      entry: saved.entry,
+      snapshot: await ensureVaultInitialized(vaultRoot)
+    }
+  })
+
+  ipcMain.handle('template:recordReuse', async (_, id: unknown) => {
+    const entry = await recordEntryReuse(vaultRoot, requireEntryId(id))
+    return { entry, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('app:openDirectory', async (_, targetPath: unknown) => {
+    if (typeof targetPath !== 'string' || !isAbsolute(targetPath)) return { ok: false }
+    try {
+      if (!(await stat(targetPath)).isDirectory()) return { ok: false }
+    } catch {
+      return { ok: false }
+    }
+    const errMsg = await shell.openPath(targetPath)
+    return { ok: errMsg === '' }
   })
 
   ipcMain.handle('app:version', () => app.getVersion())

@@ -149,6 +149,37 @@ describe('applyEntryPatch', () => {
     expect(applyEntryPatch(entry, { fileIndex: 0, fileContent: '  ' }).error).toBe('请输入可复用内容')
   })
 
+  it('updates template variables and rejects malformed ones', () => {
+    const entry = createStarterEntries()[0]
+    const result = applyEntryPatch(
+      entry,
+      { vars: [{ key: ' 项目名 ', value: '新项目' }, { key: '作者', value: '' }] },
+      new Date(2026, 11, 13)
+    )
+
+    expect(result.ok).toBe(true)
+    expect(result.changed).toBe(true)
+    expect(result.entry?.vars).toEqual([
+      { key: '项目名', value: '新项目' },
+      { key: '作者', value: '' }
+    ])
+    expect(result.entry?.files).toEqual(entry.files)
+    expect(result.entry?.updated).toBe('12-13')
+
+    expect(applyEntryPatch(entry, { vars: 'x' }).error).toBe('填空变量格式无效')
+    expect(applyEntryPatch(entry, { vars: [{ key: 'a', value: 1 }] }).error).toBe('填空变量格式无效')
+    expect(applyEntryPatch(entry, { vars: [{ key: 'a', value: 'x' }, { key: 'a', value: 'y' }] }).error).toBe(
+      '填空变量「a」重复'
+    )
+  })
+
+  it('reports no change when the same variable values are saved again', () => {
+    const entry = createStarterEntries()[0]
+    const result = applyEntryPatch(entry, { vars: entry.vars })
+    expect(result.changed).toBe(false)
+    expect(result.entry).toBe(entry)
+  })
+
   it('reports no change for an identical patch', () => {
     const entry = createStarterEntries()[2]
     const result = applyEntryPatch(entry, { title: entry.title, summary: entry.summary })

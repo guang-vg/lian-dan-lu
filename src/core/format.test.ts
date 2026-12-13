@@ -4,10 +4,10 @@ import {
   extractTopics,
   filterEntries,
   getKindInfo,
-  interpolatePlainText,
   parseTemplateSegments
 } from './format'
 import { createStarterEntries } from './seed'
+import { renderTemplateText } from './template'
 
 describe('core formatting and filtering helpers', () => {
   it('filters entries by topic, kind, and search query', () => {
@@ -54,12 +54,20 @@ describe('core formatting and filtering helpers', () => {
     ])
   })
 
-  it('interpolates plain text and excludes privateNote from generated Markdown', () => {
+  it('keeps the placeholder of an unfilled variable so preview matches the output', () => {
+    const segments = parseTemplateSegments('{{作者}} / {{未知}}', [{ key: '作者', value: '  ' }])
+    expect(segments).toEqual([
+      { text: '{{作者}}', isVar: true, key: '作者', unfilled: true },
+      { text: ' / {{未知}}', isVar: false }
+    ])
+  })
+
+  it('renders plain text and excludes privateNote from generated Markdown', () => {
     const entries = createStarterEntries()
     const tpl = entries[0]
-    expect(
-      interpolatePlainText('OUT = "{{输出目录}}" by {{作者}}', tpl.vars)
-    ).toBe('OUT = "output" by 阿林')
+    expect(renderTemplateText('OUT = "{{输出目录}}" by {{作者}}', tpl.vars)).toBe(
+      'OUT = "output" by 阿林'
+    )
 
     const md = entryToMarkdown(tpl)
     expect(md).toContain('## 模板文件')

@@ -6,10 +6,13 @@ import { todayStamp } from './entryEdit'
 import {
   createEntry,
   ensureVaultInitialized,
+  generateEntryFiles,
   getVaultSubDirPath,
   moveEntryToTrash,
+  recordEntryReuse,
   resolveVaultPaths,
   restoreEntryFromTrash,
+  saveEntryFile,
   updateEntry
 } from './vault'
 
@@ -252,5 +255,151 @@ describe('entry lifecycle: create, update, trash and restore', () => {
     const snapshot = await ensureVaultInitialized(root)
     expect(snapshot.entries.map((e) => e.id)).toEqual(['lib-1'])
     expect(snapshot.trash.map((t) => t.entry.id).sort()).toEqual(['lib-2', 'lib-3'])
+  })
+})
+
+describe('template reuse: counting, single-file save and skeleton generation', () => {
+  it('counts a reuse without changing the update date and keeps the Markdown mirror in sync', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    const first = await recordEntryReuse(root, 'lib-2')
+    const second = await recordEntryReuse(root, 'lib-2')
+    expect(first.hits).toBe(9)
+    expect(second.hits).toBe(10)
+    expect(second.updated).toBe('11-20')
+
+    const onDisk = JSON.parse(await readFile(join(paths.entriesDir, 'lib-2.json'), 'utf-8'))
+    expect(onDisk.hits).toBe(10)
+    expect(await readFile(join(paths.markdownDir, 'lib-2.md'), 'utf-8')).toContain('hits: 10')
+
+    await expect(recordEntryReuse(root, '../lib-2')).rejects.toThrow('条目编号无效')
+    await expect(recordEntryReuse(root, 'missing')).rejects.toThrow('条目不存在或已被删除')
+  })
+
+  it('never loses a count when several reuses overlap', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    await Promise.all(Array.from({ length: 5 }, () => recordEntryReuse(root, 'lib-2')))
+
+    const snapshot = await ensureVaultInitialized(root)
+    expect(snapshot.entries.find((e) => e.id === 'lib-2')?.hits).toBe(13)
+  })
+
+  it('generates all files into an empty directory, remembers the fill-in values and counts one reuse', async () => {
+    const root = await makeTempDir()
+    const target = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const vars = [
+      { key: '项目名', value: '报销整理' },
+      { key: '作者', value: '小周' },
+      { key: '输出目录', value: 'out' }
+    ]
+
+    const { result, entry } = await generateEntryFiles(root, 'lib-1', vars, target)
+
+    expect(result.created).toBe(3)
+    expect(result.skipped).toBe(0)
+    expect(entry.hits).toBe(10)
+    expect(entry.vars).toEqual(vars)
+    expect(await readFile(join(target, 'main.py'), 'utf-8')).toContain('【报销整理】运行完成 · 维护人：小周')
+    expect(await readFile(join(target, 'README.md'), 'utf-8')).toContain('# 报销整理')
+
+    const onDisk = JSON.parse(await readFile(join(paths.entriesDir, 'lib-1.json'), 'utf-8'))
+    expect(onDisk.hits).toBe(10)
+    expect(onDisk.vars).toEqual(vars)
+    expect(onDisk.files).toHaveLength(3)
+  })
+
+  it('never overwrites existing files and counts no reuse when nothing was created', async () => {
+    const root = await makeTempDir()
+    const target = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    await writeFile(join(target, 'main.py'), '我的 main.py', 'utf-8')
+    await writeFile(join(target, '启动.bat'), '我的启动', 'utf-8')
+    await writeFile(join(target, 'README.md'), '我的说明', 'utf-8')
+
+    const { result, entry } = await generateEntryFiles(root, 'lib-1', undefined, target)
+
+    expect(result.created).toBe(0)
+    expect(result.skipped).toBe(3)
+    expect(result.outcomes.every((o) => o.reason === '已存在同名文件，未覆盖')).toBe(true)
+    expect(entry.hits).toBe(9)
+    expect(await readFile(join(target, 'main.py'), 'utf-8')).toBe('我的 main.py')
+    expect(await readFile(join(target, '启动.bat'), 'utf-8')).toBe('我的启动')
+    expect(await readFile(join(target, 'README.md'), 'utf-8')).toBe('我的说明')
+  })
+
+  it('rejects invalid generation requests without touching the vault or the target directory', async () => {
+    const root = await makeTempDir()
+    const target = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    await expect(generateEntryFiles(root, 'lib-1', undefined, 'relative/dir')).rejects.toThrow(
+      '请选择有效的生成目录'
+    )
+    await expect(generateEntryFiles(root, '../lib-1', undefined, target)).rejects.toThrow('条目编号无效')
+    await expect(generateEntryFiles(root, 'lib-2', undefined, target)).rejects.toThrow(
+      '这条经验不是多文件模板，请改用「保存文件」'
+    )
+    await expect(generateEntryFiles(root, 'lib-1', [{ key: 'a', value: 1 }], target)).rejects.toThrow(
+      '填空变量格式无效'
+    )
+    await expect(generateEntryFiles(root, 'missing', undefined, target)).rejects.toThrow(
+      '条目不存在或已被删除'
+    )
+
+    expect(await readdir(target)).toEqual([])
+    const snapshot = await ensureVaultInitialized(root)
+    expect(snapshot.entries.find((e) => e.id === 'lib-1')?.hits).toBe(9)
+  })
+
+  it('saves a single rendered segment and counts one reuse', async () => {
+    const root = await makeTempDir()
+    const target = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    const card = await saveEntryFile(root, 'lib-3', { targetPath: join(target, '速通卡.md') })
+    expect(card.fileName).toBe('速通卡.md')
+    expect(card.unfilled).toEqual([])
+    expect(await readFile(card.path, 'utf-8')).toContain(
+      '# 《DeepSeek Harness 自定义 Skill》速通卡（2026-12-13）'
+    )
+    expect(card.entry.hits).toBe(6)
+
+    const bat = await saveEntryFile(root, 'lib-1', {
+      fileIndex: 1,
+      targetPath: join(target, 'run.bat')
+    })
+    expect(await readFile(bat.path, 'utf-8')).toContain('chcp 65001')
+    expect(bat.entry.hits).toBe(10)
+
+    await expect(
+      saveEntryFile(root, 'lib-1', { fileIndex: 9, targetPath: join(target, 'x.txt') })
+    ).rejects.toThrow('要保存的文件不存在')
+    await expect(saveEntryFile(root, 'lib-3', { targetPath: 'not-absolute.md' })).rejects.toThrow(
+      '请选择有效的保存位置'
+    )
+  })
+
+  it('keeps the placeholder of an unfilled variable in the saved file and reports it', async () => {
+    const root = await makeTempDir()
+    const target = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    const saved = await saveEntryFile(root, 'lib-3', {
+      vars: [
+        { key: '学习主题', value: '' },
+        { key: '日期', value: '2026-12-13' }
+      ],
+      targetPath: join(target, 'card.md')
+    })
+
+    expect(saved.unfilled).toEqual(['学习主题'])
+    expect(await readFile(saved.path, 'utf-8')).toContain('# 《{{学习主题}}》速通卡（2026-12-13）')
   })
 })

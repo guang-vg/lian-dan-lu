@@ -55,11 +55,14 @@ export interface TextSegment {
   text: string
   isVar: boolean
   key?: string
+  /** True when the variable has no value yet, so the original `{{占位符}}` is shown. */
+  unfilled?: boolean
 }
 
 /**
  * Split a template string into plain text and `{{var}}` segments for safe React rendering
- * without HTML string injection.
+ * without HTML string injection. Unfilled variables keep their placeholder text, exactly as
+ * they will appear in copied or generated output.
  */
 export function parseTemplateSegments(template: string, vars?: TemplateVar[]): TextSegment[] {
   const source = String(template ?? '')
@@ -84,12 +87,12 @@ export function parseTemplateSegments(template: string, vars?: TemplateVar[]): T
     if (match.index > lastIndex) {
       segments.push({ text: source.slice(lastIndex, match.index), isVar: false })
     }
-    const value = varMap.get(key)
-    segments.push({
-      text: value && value.length > 0 ? value : `[${key}]`,
-      isVar: true,
-      key
-    })
+    const value = varMap.get(key) ?? ''
+    segments.push(
+      value.trim().length > 0
+        ? { text: value, isVar: true, key }
+        : { text: `{{${key}}}`, isVar: true, key, unfilled: true }
+    )
     lastIndex = match.index + match[0].length
   }
 
@@ -98,15 +101,6 @@ export function parseTemplateSegments(template: string, vars?: TemplateVar[]): T
   }
 
   return segments.length > 0 ? segments : [{ text: '', isVar: false }]
-}
-
-/** Replace `{{var}}` placeholders in plain text for clipboard export or file generation. */
-export function interpolatePlainText(template: string, vars?: TemplateVar[]): string {
-  let result = String(template ?? '')
-  for (const v of vars ?? []) {
-    result = result.split(`{{${v.key}}}`).join(v.value || v.key)
-  }
-  return result
 }
 
 /** Render an entry into human- and Agent-readable Markdown (never includes privateNote). */

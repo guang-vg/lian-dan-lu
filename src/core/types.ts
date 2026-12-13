@@ -57,6 +57,7 @@ export interface EntryPatch {
   body?: string
   privateNote?: string
   outdated?: boolean
+  vars?: TemplateVar[]
   fileIndex?: number
   fileContent?: string
 }
@@ -106,3 +107,54 @@ export interface VaultSnapshot {
 }
 
 export type VaultSubDir = 'root' | 'inbox' | 'skills' | 'markdown' | 'trash'
+
+/** What happened to one template file during generation into a user-chosen directory. */
+export interface GenerateFileOutcome {
+  name: string
+  status: 'created' | 'skipped' | 'failed'
+  reason?: string
+  path?: string
+}
+
+export interface GenerateResult {
+  targetDir: string
+  outcomes: GenerateFileOutcome[]
+  created: number
+  skipped: number
+  failed: number
+  /** Variables left unfilled; their `{{占位符}}` is kept in the generated files. */
+  unfilled: string[]
+}
+
+export interface GenerateRequest {
+  entryId: string
+  vars?: TemplateVar[]
+}
+
+export interface GenerateResponse {
+  cancelled: boolean
+  result?: GenerateResult
+  entry?: VaultEntry
+  snapshot?: VaultSnapshot
+}
+
+export interface SaveFileRequest {
+  entryId: string
+  fileIndex?: number
+  vars?: TemplateVar[]
+}
+
+export interface SaveFileResponse {
+  cancelled: boolean
+  path?: string
+  dir?: string
+  fileName?: string
+  unfilled?: string[]
+  entry?: VaultEntry
+  snapshot?: VaultSnapshot
+}
+
+export interface ReuseResponse {
+  entry: VaultEntry
+  snapshot: VaultSnapshot
+}
