@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { unlinkSync, watch } from 'fs'
+import { rmdirSync, unlinkSync, watch } from 'fs'
 import { stat } from 'fs/promises'
 import { dirname, isAbsolute, join } from 'path'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
@@ -8,11 +8,14 @@ import { isSafeEntryId } from '../core/entryEdit'
 import { isSafeVersionLabel } from '../core/history'
 import { isDraftFileName } from '../core/inbox'
 import { isSafeQueueFileName } from '../core/queue'
+import { CORE_SKILL_SLUG, isSafeSkillSlug } from '../core/skills'
 import { suggestSaveFileName } from '../core/template'
 import {
   acceptInboxDraft,
   addQueueFiles,
+  condenseTopicSkill,
   createEntry,
+  deleteSkill,
   ensureVaultInitialized,
   generateEntryFiles,
   getVaultSubDirPath,
@@ -22,8 +25,11 @@ import {
   readEntry,
   readEntryVersion,
   readInboxState,
+  readSkill,
+  readSkillsState,
   recordEntryReuse,
   resolveVaultPaths,
+  restoreCoreSkill,
   restoreEntryFromTrash,
   rollbackEntryVersion,
   saveEntryFile,
@@ -176,14 +182,43 @@ function removeNamedFiles(
  * Finish pending discards right before the window closes, so a draft the user threw away does
  * not come back on the next launch. Runs synchronously because the page is already unloading.
  */
-function purgeDiscardedNow(vaultRoot: string, payload: unknown): { inbox: number; queue: number } {
+function purgeDiscardedNow(vaultRoot: string, payload: unknown): {
+  inbox: number
+  queue: number
+  skills: number
+} {
   const request =
-    payload && typeof payload === 'object' ? (payload as { inbox?: unknown; queue?: unknown }) : {}
+    payload && typeof payload === 'object'
+      ? (payload as { inbox?: unknown; queue?: unknown; skills?: unknown })
+      : {}
   const paths = resolveVaultPaths(vaultRoot)
   return {
     inbox: removeNamedFiles(paths.inboxDir, request.inbox, isDraftFileName),
-    queue: removeNamedFiles(paths.queueDir, request.queue, isSafeQueueFileName)
+    queue: removeNamedFiles(paths.queueDir, request.queue, isSafeQueueFileName),
+    skills: removeSkillsNow(paths.skillsDir, request.skills)
   }
+}
+
+/** Finish a pending skill deletion while the window closes; files added by hand next to SKILL.md stay. */
+function removeSkillsNow(skillsDir: string, slugs: unknown): number {
+  if (!Array.isArray(slugs)) return 0
+  let removed = 0
+  for (const slug of slugs) {
+    if (!isSafeSkillSlug(slug) || slug === CORE_SKILL_SLUG) continue
+    const dir = join(skillsDir, slug)
+    try {
+      unlinkSync(join(dir, 'SKILL.md'))
+      removed += 1
+    } catch {
+      continue // Already gone or locked; nothing else to do while the window is closing.
+    }
+    try {
+      rmdirSync(dir)
+    } catch {
+      // The folder still holds files someone added by hand; they stay.
+    }
+  }
+  return removed
 }
 
 function resolveVaultRoot(): string {
@@ -389,6 +424,38 @@ app.whenReady().then(async () => {
       requireVersionLabel(ver)
     )
     return { entry, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('skills:state', async () => readSkillsState(vaultRoot))
+
+  ipcMain.handle('skills:read', async (_, slug: unknown) => readSkill(vaultRoot, slug))
+
+  ipcMain.handle('skills:condense', async (_, topic: unknown) => {
+    const { skill, created } = await condenseTopicSkill(vaultRoot, topic)
+    return {
+      skill,
+      created,
+      state: await readSkillsState(vaultRoot),
+      snapshot: await ensureVaultInitialized(vaultRoot)
+    }
+  })
+
+  ipcMain.handle('skills:delete', async (_, slug: unknown) => {
+    const removed = await deleteSkill(vaultRoot, slug)
+    return {
+      removed,
+      state: await readSkillsState(vaultRoot),
+      snapshot: await ensureVaultInitialized(vaultRoot)
+    }
+  })
+
+  ipcMain.handle('skills:restoreCore', async () => {
+    const skill = await restoreCoreSkill(vaultRoot)
+    return {
+      skill,
+      state: await readSkillsState(vaultRoot),
+      snapshot: await ensureVaultInitialized(vaultRoot)
+    }
   })
 
   ipcMain.on('vault:purgeSync', (event, payload: unknown) => {

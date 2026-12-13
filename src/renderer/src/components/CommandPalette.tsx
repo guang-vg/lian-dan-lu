@@ -52,7 +52,7 @@ export function CommandPalette({
       {
         id: 'nav-skills',
         label: '前往：专属 Skill',
-        hint: '查看本地技能目录',
+        hint: '把成熟专题一键凝练成 Skill',
         run: () => onSelectView('skills')
       },
       {

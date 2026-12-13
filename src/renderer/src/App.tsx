@@ -12,6 +12,9 @@ import type {
   QueueAddOutcome,
   QueueItem,
   SaveFileResponse,
+  SkillDetail,
+  SkillSummary,
+  SkillsState,
   TemplateVar,
   VaultEntry,
   VaultSnapshot,
@@ -24,6 +27,7 @@ import { LibraryView } from './components/LibraryView'
 import { NewEntryModal } from './components/NewEntryModal'
 import { PlaceholderView } from './components/PlaceholderView'
 import { Sidebar } from './components/Sidebar'
+import { SkillsView } from './components/SkillsView'
 import { TrashModal } from './components/TrashModal'
 
 interface ToastState {
@@ -32,10 +36,14 @@ interface ToastState {
   undo?: () => void
 }
 
+/** Files or skills that are hidden right away and deleted for good once the undo time runs out. */
+type PendingKind = 'inbox' | 'queue' | 'skill'
+
 const UNDO_TOAST_MS = 5000
 const INFO_TOAST_MS = 2400
 /** Safety net next to the folder watcher: re-read the inbox while the user is looking at it. */
 const INBOX_POLL_MS = 3000
+const EMPTY_SKILLS: SkillsState = { skills: [], topics: [], minEntries: 2 }
 let toastSeq = 0
 
 function toUserMessage(err: unknown, fallback: string): string {
@@ -70,11 +78,14 @@ export function App() {
   const [trashOpen, setTrashOpen] = useState(false)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [inboxState, setInboxState] = useState<InboxState>({ inbox: [], queue: [] })
+  const [skillsState, setSkillsState] = useState<SkillsState>(EMPTY_SKILLS)
   /** Files hidden by a pending discard; they are deleted for good once the 5 seconds run out. */
   const [hiddenInbox, setHiddenInbox] = useState<string[]>([])
   const [hiddenQueue, setHiddenQueue] = useState<string[]>([])
+  const [hiddenSkills, setHiddenSkills] = useState<string[]>([])
   const pendingInboxRef = useRef<Map<string, number>>(new Map())
   const pendingQueueRef = useRef<Map<string, number>>(new Map())
+  const pendingSkillsRef = useRef<Map<string, number>>(new Map())
 
   const showToast = useCallback((message: string, undo?: () => void) => {
     toastSeq += 1
@@ -143,6 +154,32 @@ export function App() {
     return () => clearInterval(timer)
   }, [refreshInbox, view])
 
+  const refreshSkills = useCallback(async () => {
+    try {
+      const next = await window.forgeApi.getSkillsState()
+      setSkillsState((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+    } catch {
+      // Keep the last known state; the next refresh or the manual button will retry.
+    }
+  }, [])
+
+  const refreshVault = useCallback(async () => {
+    try {
+      setSnapshot(await window.forgeApi.getVaultSnapshot())
+    } catch {
+      // Keep the last known library; the next action will retry.
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshSkills()
+  }, [refreshSkills])
+
+  useEffect(() => {
+    if (view !== 'skills') return
+    void refreshSkills()
+  }, [refreshSkills, view])
+
   useEffect(() => {
     // Dropping a file anywhere on the window must never navigate the app to that file.
     const prevent = (event: Event): void => event.preventDefault()
@@ -155,12 +192,13 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    // Closing the window must not bring back a draft the user already threw away.
+    // Closing the window must not bring back a draft or a skill the user already threw away.
     const flush = (): void => {
       const inbox = [...pendingInboxRef.current.keys()]
       const queue = [...pendingQueueRef.current.keys()]
-      if (inbox.length === 0 && queue.length === 0) return
-      window.forgeApi.purgeFilesNow({ inbox, queue })
+      const skills = [...pendingSkillsRef.current.keys()]
+      if (inbox.length === 0 && queue.length === 0 && skills.length === 0) return
+      window.forgeApi.purgeFilesNow({ inbox, queue, skills })
     }
     window.addEventListener('beforeunload', flush)
     return () => window.removeEventListener('beforeunload', flush)
@@ -176,7 +214,11 @@ export function App() {
       const next = prev.filter((name) => inboxState.queue.some((item) => item.fileName === name))
       return next.length === prev.length ? prev : next
     })
-  }, [inboxState])
+    setHiddenSkills((prev) => {
+      const next = prev.filter((slug) => skillsState.skills.some((skill) => skill.slug === slug))
+      return next.length === prev.length ? prev : next
+    })
+  }, [inboxState, skillsState])
 
   const handleOpenVaultDir = useCallback(
     async (subDir: VaultSubDir = 'root') => {
@@ -384,35 +426,37 @@ export function App() {
   )
 
   /**
-   * Hide a file right away and delete it for good when the 5-second undo runs out. Undo simply
-   * stops the deletion, so nothing has to be restored and a half-finished discard cannot lose data.
+   * Hide a file or a skill right away and delete it for good when the 5-second undo runs out.
+   * Undo simply stops the deletion, so nothing has to be restored and a half-finished discard
+   * cannot lose data.
    */
   const hideForUndo = useCallback(
-    (
-      kind: 'inbox' | 'queue',
-      fileName: string,
-      label: string,
-      expire: () => Promise<void>
-    ): void => {
-      const timers = kind === 'inbox' ? pendingInboxRef.current : pendingQueueRef.current
-      const setHidden = kind === 'inbox' ? setHiddenInbox : setHiddenQueue
+    (kind: PendingKind, name: string, label: string, expire: () => Promise<void>): void => {
+      const timers =
+        kind === 'inbox'
+          ? pendingInboxRef.current
+          : kind === 'queue'
+            ? pendingQueueRef.current
+            : pendingSkillsRef.current
+      const setHidden =
+        kind === 'inbox' ? setHiddenInbox : kind === 'queue' ? setHiddenQueue : setHiddenSkills
 
-      const previous = timers.get(fileName)
+      const previous = timers.get(name)
       if (previous !== undefined) window.clearTimeout(previous)
       const timer = window.setTimeout(() => {
-        timers.delete(fileName)
+        timers.delete(name)
         void expire()
       }, UNDO_TOAST_MS)
-      timers.set(fileName, timer)
-      setHidden((prev) => (prev.includes(fileName) ? prev : [...prev, fileName]))
+      timers.set(name, timer)
+      setHidden((prev) => (prev.includes(name) ? prev : [...prev, name]))
 
       showToast(label, () => {
-        const pending = timers.get(fileName)
+        const pending = timers.get(name)
         if (pending !== undefined) {
           window.clearTimeout(pending)
-          timers.delete(fileName)
+          timers.delete(name)
         }
-        setHidden((prev) => prev.filter((name) => name !== fileName))
+        setHidden((prev) => prev.filter((item) => item !== name))
       })
     },
     [showToast]
@@ -499,6 +543,62 @@ export function App() {
     [hideForUndo, refreshInbox, showToast]
   )
 
+  const handleCondenseSkill = useCallback(
+    async (topic: string): Promise<{ skill: SkillDetail; created: boolean } | null> => {
+      try {
+        const res = await window.forgeApi.condenseTopicSkill(topic)
+        // Re-condensing a skill that was just deleted must cancel that pending deletion.
+        const pending = pendingSkillsRef.current.get(res.skill.slug)
+        if (pending !== undefined) {
+          window.clearTimeout(pending)
+          pendingSkillsRef.current.delete(res.skill.slug)
+        }
+        setHiddenSkills((prev) => prev.filter((slug) => slug !== res.skill.slug))
+        setSkillsState(res.state)
+        setSnapshot(res.snapshot)
+        showToast(
+          res.created
+            ? `已生成 skills/${res.skill.slug}/SKILL.md`
+            : `已按最新经验重新凝练 skills/${res.skill.slug}/SKILL.md`
+        )
+        return { skill: res.skill, created: res.created }
+      } catch (err) {
+        await refreshSkills()
+        showToast(toUserMessage(err, '凝练失败，请重试'))
+        return null
+      }
+    },
+    [refreshSkills, showToast]
+  )
+
+  const handleDeleteSkill = useCallback(
+    (skill: SkillSummary): void => {
+      hideForUndo('skill', skill.slug, `已删除「${skill.name}」`, async () => {
+        try {
+          const res = await window.forgeApi.deleteSkill(skill.slug)
+          setSkillsState(res.state)
+          setSnapshot(res.snapshot)
+        } catch (err) {
+          setHiddenSkills((prev) => prev.filter((slug) => slug !== skill.slug))
+          await refreshSkills()
+          showToast(toUserMessage(err, 'Skill 暂时删不掉，请稍后再试'))
+        }
+      })
+    },
+    [hideForUndo, refreshSkills, showToast]
+  )
+
+  const handleRestoreCoreSkill = useCallback(async (): Promise<void> => {
+    try {
+      const res = await window.forgeApi.restoreCoreSkill()
+      setSkillsState(res.state)
+      setSnapshot(res.snapshot)
+      showToast('已恢复内置「经验管家」的默认内容')
+    } catch (err) {
+      showToast(toUserMessage(err, '恢复失败，请重试'))
+    }
+  }, [showToast])
+
   const handleLoadVersion = useCallback(
     (entryId: string, ver: string): Promise<{ found: boolean; entry?: VaultEntry }> =>
       window.forgeApi.getEntryVersion(entryId, ver),
@@ -582,7 +682,7 @@ export function App() {
                 <>
                   <strong>专属 Skill</strong>
                   <span>/</span>
-                  <span>技能目录</span>
+                  <span>从经验自动凝练</span>
                 </>
               )}
               {view === 'agents' && (
@@ -675,9 +775,27 @@ export function App() {
                 }}
                 onNotify={showToast}
               />
+            ) : view === 'skills' ? (
+              <SkillsView
+                state={skillsState}
+                entries={entries}
+                paths={snapshot.paths}
+                hiddenSlugs={hiddenSkills}
+                onCondense={handleCondenseSkill}
+                onDelete={handleDeleteSkill}
+                onRestoreCore={handleRestoreCoreSkill}
+                onOpenDir={(subDir) => {
+                  void handleOpenVaultDir(subDir)
+                }}
+                onRefresh={() => {
+                  void refreshSkills()
+                  void refreshVault()
+                }}
+                onNotify={showToast}
+              />
             ) : (
               <PlaceholderView
-                view={view}
+                view="agents"
                 paths={snapshot.paths}
                 onOpenDir={handleOpenVaultDir}
                 onBackToLibrary={() => setView('library')}

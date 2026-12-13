@@ -33,6 +33,11 @@ const forgeApi: ForgeApi = {
     ipcRenderer.invoke('vault:readVersion', entryId, ver),
   rollbackEntry: (entryId: string, ver: string) =>
     ipcRenderer.invoke('vault:rollback', entryId, ver),
+  getSkillsState: () => ipcRenderer.invoke('skills:state'),
+  getSkill: (slug: string) => ipcRenderer.invoke('skills:read', slug),
+  condenseTopicSkill: (topic: string) => ipcRenderer.invoke('skills:condense', topic),
+  deleteSkill: (slug: string) => ipcRenderer.invoke('skills:delete', slug),
+  restoreCoreSkill: () => ipcRenderer.invoke('skills:restoreCore'),
   getDroppedPaths: (files: DroppedFile[]) =>
     files
       .map((file) => {

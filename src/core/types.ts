@@ -221,3 +221,44 @@ export interface ReuseResponse {
   entry: VaultEntry
   snapshot: VaultSnapshot
 }
+
+/** One `SKILL.md` found in the local skills folder, already parsed when it is readable. */
+export interface SkillSummary {
+  slug: string
+  name: string
+  description: string
+  builtin: boolean
+  /** Topic a condensed skill was built from; empty for the built-in or a hand-written skill. */
+  topic: string
+  entryCount: number
+  updatedAt: string
+  size: number
+  ok: boolean
+  reason?: string
+}
+
+export interface SkillDetail extends SkillSummary {
+  path: string
+  content: string
+}
+
+/** How close one topic is to being condensed into its own skill. */
+export interface TopicReadiness {
+  topic: string
+  total: number
+  /** Entries that are not marked outdated; only these go into a skill. */
+  valid: number
+  outdated: number
+  hits: number
+  ready: boolean
+  /** How many more valid entries the topic needs before it can be condensed. */
+  missing: number
+  slug: string
+  condensed: boolean
+}
+
+export interface SkillsState {
+  skills: SkillSummary[]
+  topics: TopicReadiness[]
+  minEntries: number
+}

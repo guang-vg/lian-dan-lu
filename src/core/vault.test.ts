@@ -3,10 +3,13 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { todayStamp } from './entryEdit'
+import { CORE_SKILL_SLUG, parseSkillFile, slugifyTopic } from './skills'
 import {
   acceptInboxDraft,
   addQueueFiles,
+  condenseTopicSkill,
   createEntry,
+  deleteSkill,
   ensureVaultInitialized,
   generateEntryFiles,
   getVaultSubDirPath,
@@ -15,8 +18,11 @@ import {
   purgeQueueFile,
   readEntryVersion,
   readInboxState,
+  readSkill,
+  readSkillsState,
   recordEntryReuse,
   resolveVaultPaths,
+  restoreCoreSkill,
   restoreEntryFromTrash,
   rollbackEntryVersion,
   saveEntryFile,
@@ -47,13 +53,20 @@ describe('ensureVaultInitialized', () => {
     expect(snapshot.entries).toHaveLength(3)
     expect(snapshot.entries.map((e) => e.id)).toEqual(['lib-1', 'lib-2', 'lib-3'])
     expect(snapshot.inboxCount).toBe(0)
-    expect(snapshot.skillCount).toBe(0)
+    // The built-in butler skill is part of a fresh vault (T-05).
+    expect(snapshot.skillCount).toBe(1)
 
     const paths = resolveVaultPaths(root)
     const entryFiles = await readdir(paths.entriesDir)
     const mdFiles = await readdir(paths.markdownDir)
     expect(entryFiles.sort()).toEqual(['lib-1.json', 'lib-2.json', 'lib-3.json'])
     expect(mdFiles.sort()).toEqual(['lib-1.md', 'lib-2.md', 'lib-3.md'])
+
+    const coreSkill = await readFile(
+      join(paths.skillsDir, 'compound-vault-manager', 'SKILL.md'),
+      'utf-8'
+    )
+    expect(coreSkill).toContain('name: compound-vault-manager')
 
     const mdContent = await readFile(join(paths.markdownDir, 'lib-1.md'), 'utf-8')
     expect(mdContent).toContain('# Python 自动化脚本起手模板')
@@ -747,5 +760,167 @@ describe('version history: snapshots and one-click rollback', () => {
 
     const after = await ensureVaultInitialized(root)
     expect(after.entries.find((entry) => entry.id === 'lib-2')).toEqual(original)
+  })
+})
+
+describe('skills: built-in butler skill and one-click condensing', () => {
+  const TOPIC = 'Windows 发给朋友'
+  const coreFile = (root: string): string =>
+    join(resolveVaultPaths(root).skillsDir, CORE_SKILL_SLUG, 'SKILL.md')
+
+  it('ships the built-in butler skill, never overwrites it and can restore it on request', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    const builtIn = await readFile(coreFile(root), 'utf-8')
+    expect(builtIn).toContain('name: compound-vault-manager')
+    expect(builtIn).toContain(resolveVaultPaths(root).inboxDir)
+
+    const state = await readSkillsState(root)
+    expect(state.minEntries).toBe(2)
+    expect(state.skills).toHaveLength(1)
+    expect(state.skills[0]).toMatchObject({
+      slug: CORE_SKILL_SLUG,
+      name: CORE_SKILL_SLUG,
+      builtin: true,
+      topic: '',
+      ok: true
+    })
+    expect(state.skills[0]?.description).toContain('经验管家')
+
+    // A hand-edited built-in file is left alone, and the list says why it cannot be read.
+    await writeFile(coreFile(root), '我自己改过的内容', 'utf-8')
+    await ensureVaultInitialized(root)
+    expect(await readFile(coreFile(root), 'utf-8')).toBe('我自己改过的内容')
+    const edited = await readSkillsState(root)
+    expect(edited.skills[0]).toMatchObject({ ok: false, reason: 'SKILL.md 开头缺少 name 说明' })
+
+    const restored = await restoreCoreSkill(root)
+    expect(restored.ok).toBe(true)
+    expect(restored.content).toBe(builtIn)
+    expect(await readFile(coreFile(root), 'utf-8')).toBe(builtIn)
+  })
+
+  it('condenses a mature topic into a standard SKILL.md and lists it', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const slug = slugifyTopic(TOPIC)
+
+    const before = await readSkillsState(root)
+    expect(before.topics.map((topic) => topic.topic)).toEqual([TOPIC, '学习复盘'])
+    expect(before.topics[0]).toMatchObject({ valid: 2, ready: true, missing: 0, condensed: false })
+    expect(before.topics[1]).toMatchObject({ valid: 1, ready: false, missing: 1 })
+
+    await expect(condenseTopicSkill(root, '学习复盘')).rejects.toThrow('还差 1 条有效经验')
+
+    const { skill, created } = await condenseTopicSkill(root, TOPIC)
+    expect(created).toBe(true)
+    expect(skill.slug).toBe(slug)
+    expect(skill.path).toBe(join(paths.skillsDir, slug, 'SKILL.md'))
+    expect(skill.ok).toBe(true)
+    expect(skill.topic).toBe(TOPIC)
+    expect(skill.entryCount).toBe(2)
+
+    const onDisk = await readFile(skill.path, 'utf-8')
+    expect(onDisk).toBe(skill.content)
+    expect(parseSkillFile(onDisk)).toMatchObject({ ok: true, name: slug, topic: TOPIC })
+    expect(onDisk).toContain('Python 自动化脚本起手模板')
+    expect(onDisk).toContain('Windows 中文路径与工作目录避坑法则')
+    expect(onDisk).toContain('## 来源与更新')
+    // A skill is shared with Agents, so a private note must never end up in it.
+    expect(onDisk).not.toContain('内网代理地址')
+
+    const after = await readSkillsState(root)
+    expect(after.skills.map((item) => item.slug)).toEqual([CORE_SKILL_SLUG, slug])
+    expect(after.topics[0]).toMatchObject({ condensed: true, slug })
+    expect((await ensureVaultInitialized(root)).skillCount).toBe(2)
+    expect((await readSkill(root, slug)).content).toBe(onDisk)
+  })
+
+  it('re-condensing refreshes the same file and leaves outdated entries out', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const slug = slugifyTopic(TOPIC)
+
+    const first = await condenseTopicSkill(root, TOPIC)
+    await updateEntry(root, 'lib-2', { body: '改过的新正文' })
+    const second = await condenseTopicSkill(root, TOPIC)
+    expect(second.created).toBe(false)
+    expect(second.skill.path).toBe(first.skill.path)
+    expect(second.skill.content).toContain('改过的新正文')
+    expect((await readdir(resolveVaultPaths(root).skillsDir)).sort()).toEqual(
+      [CORE_SKILL_SLUG, slug].sort()
+    )
+
+    await updateEntry(root, 'lib-2', { outdated: true })
+    const third = await condenseTopicSkill(root, TOPIC)
+    expect(third.skill.entryCount).toBe(1)
+    expect(third.skill.content).not.toContain('Windows 中文路径与工作目录避坑法则')
+    expect(third.skill.content).toContain('另有 1 条已标失效，未纳入')
+
+    // With nothing valid left the existing file stays exactly as it was.
+    await updateEntry(root, 'lib-1', { outdated: true })
+    await expect(condenseTopicSkill(root, TOPIC)).rejects.toThrow('还没有有效经验')
+    expect(await readFile(third.skill.path, 'utf-8')).toBe(third.skill.content)
+  })
+
+  it('never overwrites a skill that belongs to something else', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const slug = slugifyTopic(TOPIC)
+    const handMade = '---\nname: windows-x\ndescription: 手写的技能\n---\n\n手写内容'
+    await mkdir(join(paths.skillsDir, slug), { recursive: true })
+    await writeFile(join(paths.skillsDir, slug, 'SKILL.md'), handMade, 'utf-8')
+
+    await expect(condenseTopicSkill(root, TOPIC)).rejects.toThrow('已被另一个 Skill 占用')
+    expect(await readFile(join(paths.skillsDir, slug, 'SKILL.md'), 'utf-8')).toBe(handMade)
+
+    const state = await readSkillsState(root)
+    expect(state.skills.find((item) => item.slug === slug)).toMatchObject({
+      name: 'windows-x',
+      topic: '',
+      description: '手写的技能'
+    })
+    expect(state.topics[0]?.condensed).toBe(false)
+  })
+
+  it('deletes a skill without touching the built-in one or hand-added files', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const slug = slugifyTopic(TOPIC)
+    await condenseTopicSkill(root, TOPIC)
+    await writeFile(join(paths.skillsDir, slug, '我的补充.txt'), '别删我', 'utf-8')
+
+    await expect(deleteSkill(root, CORE_SKILL_SLUG)).rejects.toThrow('不能删除')
+    expect(await readFile(coreFile(root), 'utf-8')).toContain('经验管家')
+
+    expect(await deleteSkill(root, slug)).toBe(true)
+    expect(await readdir(join(paths.skillsDir, slug))).toEqual(['我的补充.txt'])
+    expect(await readFile(join(paths.skillsDir, slug, '我的补充.txt'), 'utf-8')).toBe('别删我')
+    expect(await deleteSkill(root, slug)).toBe(false)
+
+    const state = await readSkillsState(root)
+    expect(state.skills.map((item) => item.slug)).toEqual([CORE_SKILL_SLUG])
+    expect(state.topics[0]?.condensed).toBe(false)
+    expect((await ensureVaultInitialized(root)).skillCount).toBe(1)
+  })
+
+  it('rejects unknown topics, unsafe names and missing skills without writing anything', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    await expect(condenseTopicSkill(root, '  ')).rejects.toThrow('请选择要凝练的专题')
+    await expect(condenseTopicSkill(root, '不存在的专题')).rejects.toThrow('还没有有效经验')
+    await expect(condenseTopicSkill(root, 'x'.repeat(41))).rejects.toThrow('专题请控制在 40 字以内')
+    await expect(readSkill(root, '../compound-vault-manager')).rejects.toThrow('Skill 名称无效')
+    await expect(readSkill(root, 'missing-skill')).rejects.toThrow('这个 Skill 不存在或已被删除')
+    await expect(deleteSkill(root, '../x')).rejects.toThrow('Skill 名称无效')
+
+    expect(await readdir(paths.skillsDir)).toEqual([CORE_SKILL_SLUG])
+    expect(await readdir(paths.entriesDir)).toHaveLength(3)
   })
 })

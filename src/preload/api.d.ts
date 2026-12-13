@@ -9,6 +9,8 @@ import type {
   ReuseResponse,
   SaveFileRequest,
   SaveFileResponse,
+  SkillDetail,
+  SkillsState,
   TrashRecord,
   VaultEntry,
   VaultSnapshot,
@@ -71,14 +73,37 @@ export interface RollbackResult {
   snapshot: VaultSnapshot
 }
 
+export interface CondenseSkillResult {
+  skill: SkillDetail
+  /** False when the topic already had a skill and it was refreshed instead. */
+  created: boolean
+  state: SkillsState
+  snapshot: VaultSnapshot
+}
+
+export interface DeleteSkillResult {
+  /** False when the skill was already gone. */
+  removed: boolean
+  state: SkillsState
+  snapshot: VaultSnapshot
+}
+
+export interface RestoreCoreSkillResult {
+  skill: SkillDetail
+  state: SkillsState
+  snapshot: VaultSnapshot
+}
+
 export interface PurgeRequest {
   inbox: string[]
   queue: string[]
+  skills: string[]
 }
 
 export interface PurgeCount {
   inbox: number
   queue: number
+  skills: number
 }
 
 export interface ForgeApi {
@@ -101,6 +126,11 @@ export interface ForgeApi {
   purgeQueueFile: (fileName: string) => Promise<PurgeResult>
   getEntryVersion: (entryId: string, ver: string) => Promise<EntryVersionResult>
   rollbackEntry: (entryId: string, ver: string) => Promise<RollbackResult>
+  getSkillsState: () => Promise<SkillsState>
+  getSkill: (slug: string) => Promise<SkillDetail>
+  condenseTopicSkill: (topic: string) => Promise<CondenseSkillResult>
+  deleteSkill: (slug: string) => Promise<DeleteSkillResult>
+  restoreCoreSkill: () => Promise<RestoreCoreSkillResult>
   /** Real paths of files the user dropped onto the window. */
   getDroppedPaths: (files: File[]) => string[]
   /** Subscribe to "the inbox or queue folder changed on disk"; returns an unsubscribe function. */

@@ -1,7 +1,7 @@
 import { randomBytes } from 'crypto'
 import { constants } from 'fs'
 import type { Dirent } from 'fs'
-import { copyFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
+import { copyFile, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from 'fs/promises'
 import { basename, isAbsolute, join } from 'path'
 import {
   applyEntryPatch,
@@ -17,6 +17,16 @@ import { buildRollbackEntry, isSafeVersionLabel } from './history'
 import { draftFormat, isDraftFileName, parseInboxDraft } from './inbox'
 import { isSafeQueueFileName } from './queue'
 import { createStarterEntries } from './seed'
+import {
+  CORE_SKILL_SLUG,
+  MIN_TOPIC_ENTRIES,
+  buildCoreSkill,
+  buildTopicSkill,
+  collectTopicReadiness,
+  isSafeSkillSlug,
+  parseSkillFile,
+  slugifyTopic
+} from './skills'
 import { collectUnfilledVars, renderTemplateText, validateTemplateVars } from './template'
 import type {
   GenerateResult,
@@ -25,6 +35,9 @@ import type {
   QueueAddOutcome,
   QueueItem,
   RestoreResult,
+  SkillDetail,
+  SkillSummary,
+  SkillsState,
   TemplateVar,
   TrashRecord,
   VaultEntry,
@@ -290,6 +303,9 @@ async function ensureVaultUnlocked(rootDir: string): Promise<VaultSnapshot> {
     mkdir(paths.trashDir, { recursive: true }),
     mkdir(paths.skillsDir, { recursive: true })
   ])
+
+  // The built-in butler skill ships with the app; an existing file is never overwritten.
+  await ensureCoreSkillUnlocked(paths)
 
   let meta = await readMetaSafely(paths.metaFile)
   const existingEntryFiles = (await readdir(paths.entriesDir)).filter((n) => n.endsWith('.json'))
@@ -909,4 +925,257 @@ export function rollbackEntryVersion(
   ver: unknown
 ): Promise<VaultEntry> {
   return serialize(() => rollbackEntryVersionUnlocked(rootDir, id, ver))
+}
+
+/* ── 专属 Skill：内置「经验管家」与同专题一键凝练 ─────────────────────────── */
+
+const MAX_SKILL_FILE_BYTES = 512 * 1024
+const MAX_TOPIC_LEN = 40
+
+function skillFilePath(paths: VaultPaths, slug: string): string {
+  return join(paths.skillsDir, slug, 'SKILL.md')
+}
+
+/** Write the built-in butler skill once; a file that is already there is never overwritten. */
+async function ensureCoreSkillUnlocked(paths: VaultPaths): Promise<void> {
+  const filePath = skillFilePath(paths, CORE_SKILL_SLUG)
+  if (await fileExists(filePath)) return
+  await mkdir(join(paths.skillsDir, CORE_SKILL_SLUG), { recursive: true })
+  await writeFile(filePath, buildCoreSkill(paths), 'utf-8')
+}
+
+/** List every `skills/<名称>/SKILL.md`, built-in first, then newest first. */
+async function readSkillSummariesUnlocked(paths: VaultPaths): Promise<SkillSummary[]> {
+  let dirents: Dirent[] = []
+  try {
+    dirents = await readdir(paths.skillsDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+
+  const summaries: SkillSummary[] = []
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() || !isSafeSkillSlug(dirent.name)) continue
+    const filePath = skillFilePath(paths, dirent.name)
+
+    let size = 0
+    let updatedAt = ''
+    try {
+      const info = await stat(filePath)
+      if (!info.isFile()) continue
+      size = info.size
+      updatedAt = info.mtime.toISOString()
+    } catch {
+      continue // A folder without SKILL.md is not a skill.
+    }
+
+    const base = { slug: dirent.name, builtin: dirent.name === CORE_SKILL_SLUG, updatedAt, size }
+    if (size > MAX_SKILL_FILE_BYTES) {
+      summaries.push({
+        ...base,
+        name: dirent.name,
+        description: '',
+        topic: '',
+        entryCount: 0,
+        ok: false,
+        reason: 'SKILL.md 超过 512 KB，无法读取'
+      })
+      continue
+    }
+
+    try {
+      const parsed = parseSkillFile(await readFile(filePath, 'utf-8'))
+      summaries.push({
+        ...base,
+        name: parsed.name || dirent.name,
+        description: parsed.description,
+        topic: parsed.topic,
+        entryCount: parsed.entryCount,
+        ok: parsed.ok,
+        reason: parsed.reason
+      })
+    } catch {
+      summaries.push({
+        ...base,
+        name: dirent.name,
+        description: '',
+        topic: '',
+        entryCount: 0,
+        ok: false,
+        reason: 'SKILL.md 读取失败'
+      })
+    }
+  }
+
+  return summaries.sort(
+    (a, b) =>
+      Number(b.builtin) - Number(a.builtin) ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      a.slug.localeCompare(b.slug)
+  )
+}
+
+async function readSkillsStateUnlocked(rootDir: string): Promise<SkillsState> {
+  const paths = resolveVaultPaths(rootDir)
+  await mkdir(paths.skillsDir, { recursive: true })
+  await ensureCoreSkillUnlocked(paths)
+
+  const [entries, skills] = await Promise.all([
+    readEntriesFromDisk(paths.entriesDir),
+    readSkillSummariesUnlocked(paths)
+  ])
+
+  return { skills, topics: collectTopicReadiness(entries, skills), minEntries: MIN_TOPIC_ENTRIES }
+}
+
+/** List every skill in the open vault and how far each topic is from being condensed. */
+export function readSkillsState(rootDir: string): Promise<SkillsState> {
+  return serialize(() => readSkillsStateUnlocked(rootDir))
+}
+
+/** Read the full text of one skill for the preview. */
+async function readSkillUnlocked(rootDir: string, slug: unknown): Promise<SkillDetail> {
+  if (!isSafeSkillSlug(slug)) throw new Error('Skill 名称无效')
+  const paths = resolveVaultPaths(rootDir)
+  const filePath = skillFilePath(paths, slug)
+
+  let size = 0
+  let updatedAt = ''
+  let raw = ''
+  try {
+    const info = await stat(filePath)
+    if (!info.isFile()) throw new Error('not a file')
+    size = info.size
+    updatedAt = info.mtime.toISOString()
+    raw = await readFile(filePath, 'utf-8')
+  } catch {
+    throw new Error('这个 Skill 不存在或已被删除')
+  }
+  if (size > MAX_SKILL_FILE_BYTES) throw new Error('SKILL.md 超过 512 KB，无法预览')
+
+  const parsed = parseSkillFile(raw)
+  return {
+    slug,
+    name: parsed.name || slug,
+    description: parsed.description,
+    builtin: slug === CORE_SKILL_SLUG,
+    topic: parsed.topic,
+    entryCount: parsed.entryCount,
+    updatedAt,
+    size,
+    ok: parsed.ok,
+    reason: parsed.reason,
+    path: filePath,
+    content: raw
+  }
+}
+
+export function readSkill(rootDir: string, slug: unknown): Promise<SkillDetail> {
+  return serialize(() => readSkillUnlocked(rootDir, slug))
+}
+
+/**
+ * Condense every valid entry of one topic into `skills/<名称>/SKILL.md`. A new skill needs a
+ * mature topic; re-condensing refreshes the topic's own file as long as one valid entry is left.
+ * A skill that belongs to something else is never overwritten.
+ */
+async function condenseTopicSkillUnlocked(
+  rootDir: string,
+  topicInput: unknown
+): Promise<{ skill: SkillDetail; created: boolean }> {
+  const topic = typeof topicInput === 'string' ? topicInput.trim() : ''
+  if (!topic) throw new Error('请选择要凝练的专题')
+  if (topic.length > MAX_TOPIC_LEN) throw new Error(`专题请控制在 ${MAX_TOPIC_LEN} 字以内`)
+
+  const paths = resolveVaultPaths(rootDir)
+  const entries = (await readEntriesFromDisk(paths.entriesDir)).filter(
+    (entry) => entry.topic === topic
+  )
+  const validCount = entries.filter((entry) => !entry.outdated).length
+  if (validCount === 0) throw new Error('这个专题还没有有效经验，无法凝练')
+
+  const slug = slugifyTopic(topic)
+  const filePath = skillFilePath(paths, slug)
+  const existed = await fileExists(filePath)
+  let ownSkill = false
+  if (existed) {
+    let existing = ''
+    try {
+      existing = await readFile(filePath, 'utf-8')
+    } catch {
+      throw new Error('同名 Skill 读取失败，未覆盖')
+    }
+    ownSkill = parseSkillFile(existing).topic === topic
+  }
+
+  // A new skill needs a mature topic; refreshing one's own skill only needs something to put in it.
+  if (validCount < MIN_TOPIC_ENTRIES && !ownSkill) {
+    throw new Error(`「${topic}」还差 ${MIN_TOPIC_ENTRIES - validCount} 条有效经验才能凝练`)
+  }
+  if (existed && !ownSkill) {
+    throw new Error('这个技能名已被另一个 Skill 占用，未覆盖；请先在下面的列表里删除它')
+  }
+
+  try {
+    await mkdir(join(paths.skillsDir, slug), { recursive: true })
+    await writeFile(filePath, buildTopicSkill(topic, entries), 'utf-8')
+  } catch (err) {
+    throw new Error(`凝练失败：${describeFsError(err)}`)
+  }
+
+  return { skill: await readSkillUnlocked(rootDir, slug), created: !existed }
+}
+
+export function condenseTopicSkill(
+  rootDir: string,
+  topic: unknown
+): Promise<{ skill: SkillDetail; created: boolean }> {
+  return serialize(() => condenseTopicSkillUnlocked(rootDir, topic))
+}
+
+/**
+ * Permanently delete one skill; `false` means it was already gone. The built-in skill cannot be
+ * deleted, and files someone added next to SKILL.md are left untouched.
+ */
+async function deleteSkillUnlocked(rootDir: string, slug: unknown): Promise<boolean> {
+  if (!isSafeSkillSlug(slug)) throw new Error('Skill 名称无效')
+  if (slug === CORE_SKILL_SLUG) {
+    throw new Error('内置「经验管家」不能删除；想回到默认内容，请点「恢复内置内容」')
+  }
+
+  const paths = resolveVaultPaths(rootDir)
+  try {
+    await unlink(skillFilePath(paths, slug))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw new Error(`Skill 暂时删不掉：${describeFsError(err)}`)
+  }
+
+  // Remove the folder only when nothing else is left in it, so hand-added files are never destroyed.
+  try {
+    await rmdir(join(paths.skillsDir, slug))
+  } catch {
+    // Not empty, or already gone.
+  }
+  return true
+}
+
+export function deleteSkill(rootDir: string, slug: unknown): Promise<boolean> {
+  return serialize(() => deleteSkillUnlocked(rootDir, slug))
+}
+
+/** Rewrite the built-in butler skill with the current built-in text. */
+async function restoreCoreSkillUnlocked(rootDir: string): Promise<SkillDetail> {
+  const paths = resolveVaultPaths(rootDir)
+  try {
+    await mkdir(join(paths.skillsDir, CORE_SKILL_SLUG), { recursive: true })
+    await writeFile(skillFilePath(paths, CORE_SKILL_SLUG), buildCoreSkill(paths), 'utf-8')
+  } catch (err) {
+    throw new Error(`内置 Skill 写入失败：${describeFsError(err)}`)
+  }
+  return readSkillUnlocked(rootDir, CORE_SKILL_SLUG)
+}
+
+export function restoreCoreSkill(rootDir: string): Promise<SkillDetail> {
+  return serialize(() => restoreCoreSkillUnlocked(rootDir))
 }

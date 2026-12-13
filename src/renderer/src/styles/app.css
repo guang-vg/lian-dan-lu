@@ -1950,11 +1950,345 @@ select {
   font-size: 11px;
 }
 
+/* 专属 Skill：同专题一键凝练（极简结构图 + 精准进度条） */
+.topic-strip {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  padding: 0;
+}
+
+.topic-strip-count {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.tab-item.active .topic-strip-count {
+  color: var(--ink-2);
+}
+
+.synth-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.synth-head {
+  padding: 14px 18px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.synth-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.synth-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.synth-head .btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  transform: none;
+}
+
+.synth-grid {
+  display: grid;
+  grid-template-columns: 1fr 64px 1fr;
+  align-items: center;
+  padding: 20px 18px;
+  gap: 8px;
+}
+
+.synth-src-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.synth-node {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  transition: border-color 0.2s, transform 0.2s var(--ease-fast);
+}
+
+.synth-node-title {
+  font-weight: 500;
+  color: var(--ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.synth-node-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.synth-node-empty {
+  color: var(--ink-3);
+}
+
+.synth-panel.running .synth-node {
+  border-color: var(--ink-1);
+  transform: translateX(4px);
+}
+
+.synth-svg {
+  width: 100%;
+  height: 124px;
+  overflow: visible;
+}
+
+.s-line {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.25;
+}
+
+.s-trace {
+  fill: none;
+  stroke: var(--ink-1);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-dasharray: 22 140;
+  stroke-dashoffset: 162;
+  opacity: 0;
+}
+
+.synth-panel.running .s-trace {
+  opacity: 1;
+  animation: traceFlow 0.78s var(--ease-fast) forwards;
+}
+
+.synth-panel.done .s-line {
+  stroke: var(--signal-ok);
+  opacity: 0.6;
+}
+
+.synth-target {
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  transition: border-color 0.25s;
+}
+
+.synth-panel.done .synth-target {
+  border-color: var(--signal-ok);
+}
+
+.synth-target-path {
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.synth-target-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.synth-target-desc {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.synth-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--signal-ok);
+}
+
+.progress-rail {
+  height: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--ink-1);
+  transition: width 0.78s var(--ease-fast), background-color 0.25s;
+}
+
+.synth-panel.running .progress-fill {
+  width: 85%;
+}
+
+.synth-panel.done .progress-fill {
+  width: 100%;
+  background: var(--signal-ok);
+}
+
+.synth-preview {
+  padding: 0 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.synth-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* 已拥有的 Skills 列表 */
+.skill-section-title {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.skill-table {
+  border-top: 1px solid var(--border);
+}
+
+.skill-item {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.skill-row {
+  padding: 13px 6px;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+}
+
+.skill-id {
+  min-width: 0;
+}
+
+.skill-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.skill-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.skill-slug {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.skill-desc {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.skill-meta {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.skill-bad {
+  color: var(--signal-danger);
+}
+
+.skill-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.skill-preview-box {
+  padding: 0 6px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-preview {
+  max-height: 420px;
+}
+
+.skill-loading {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.skill-empty {
+  padding: 18px 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+@keyframes traceFlow {
+  from {
+    stroke-dashoffset: 162;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 @media (max-width: 920px) {
   .page-canvas {
     padding: 20px;
   }
   .queue-actions {
     flex-direction: row;
+  }
+  .synth-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .synth-svg {
+    display: none;
+  }
+  .skill-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .skill-actions {
+    justify-content: flex-start;
   }
 }

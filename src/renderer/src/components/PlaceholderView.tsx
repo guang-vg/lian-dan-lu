@@ -1,22 +1,16 @@
-import type { NavView, VaultPaths, VaultSubDir } from '@core/types'
+import type { VaultPaths, VaultSubDir } from '@core/types'
 
 interface PlaceholderViewProps {
-  view: Exclude<NavView, 'library' | 'inbox'>
+  view: 'agents'
   paths: VaultPaths | null
   onOpenDir: (subDir: VaultSubDir) => void
   onBackToLibrary: () => void
 }
 
 const VIEW_COPY: Record<
-  Exclude<NavView, 'library' | 'inbox'>,
+  'agents',
   { title: string; desc: string; subDir: VaultSubDir; buttonLabel: string }
 > = {
-  skills: {
-    title: '专属 Skill 目录已准备就绪',
-    desc: '本机 skills 标准目录已自动创建。后续批次将上线内置「经验管家」核心 Skill 与同专题一键凝练功能。',
-    subDir: 'skills',
-    buttonLabel: '打开 Skill 目录'
-  },
   agents: {
     title: 'Agent 同步与能力包入口已预留',
     desc: '后续批次将接入 DeepSeek Harness、WorkBuddy 一键同步以及自动剥离私密备注的「能力包」打包/拆包流程。',
@@ -32,14 +26,7 @@ export function PlaceholderView({
   onBackToLibrary
 }: PlaceholderViewProps) {
   const copy = VIEW_COPY[view]
-  const targetPath =
-    paths === null
-      ? ''
-      : copy.subDir === 'inbox'
-        ? paths.inboxDir
-        : copy.subDir === 'skills'
-          ? paths.skillsDir
-          : paths.root
+  const targetPath = paths === null ? '' : paths.root
 
   return (
     <div className="empty-view view-fade">
