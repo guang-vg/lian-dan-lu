@@ -1,0 +1,46 @@
+:root,
+[data-theme='swiss'] {
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #f7f7f8;
+  --bg-subtle: #f3f3f5;
+  --bg-hover: #ececef;
+  --bg-active: #e8e8ec;
+  --bg-code: #fafafb;
+  --bg-titlebar: #f7f7f8;
+
+  --border: #e6e6ea;
+  --border-subtle: #efeff2;
+  --border-strong: #d0d1d8;
+
+  --ink-1: #111214;
+  --ink-2: #52555e;
+  --ink-3: #8a8e99;
+
+  --action-bg: #141518;
+  --action-hover: #272930;
+  --action-ink: #ffffff;
+
+  --signal-accent: #d94826;
+  --signal-accent-soft: rgba(217, 72, 38, 0.08);
+  --signal-ok: #15803d;
+  --signal-ok-soft: rgba(21, 128, 61, 0.08);
+  --signal-warn: #b45309;
+  --signal-warn-soft: rgba(180, 83, 9, 0.08);
+  --signal-blue: #1d4ed8;
+  --signal-blue-soft: rgba(29, 78, 216, 0.08);
+  --signal-danger: #b91c1c;
+  --signal-danger-soft: rgba(185, 28, 28, 0.08);
+
+  --shadow-popover: 0 16px 40px rgba(17, 18, 20, 0.12), 0 0 0 1px rgba(17, 18, 20, 0.08);
+  --shadow-toast: 0 8px 24px rgba(17, 18, 20, 0.1), 0 0 0 1px rgba(17, 18, 20, 0.08);
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+
+  --font-ui: 'Segoe UI Variable Text', 'Segoe UI', 'SF Pro Text', -apple-system, 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --font-display: 'Segoe UI Variable Display', 'Segoe UI', 'SF Pro Display', -apple-system, 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --ease-fast: cubic-bezier(0.16, 1, 0.3, 1);
+}
