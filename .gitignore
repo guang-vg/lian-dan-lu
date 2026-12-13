@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+out/
+release/
+.venv/
+__pycache__/
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.DS_Store
+Thumbs.db

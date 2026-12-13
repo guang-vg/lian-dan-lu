@@ -1,0 +1,45 @@
+#!/bin/sh
+# vibe-suite 提交前自动检查：1) 拦截密钥与敏感文件  2) 运行一键检查。不要用 --no-verify 绕过。
+fail=0
+list=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACM)
+OLDIFS=$IFS
+IFS='
+'
+for f in $list; do
+  case "$f" in
+    .githooks/*) continue ;;
+    *.example|*.sample) ;;
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519)
+      echo "[X] 不能提交密钥或环境变量文件: $f"
+      fail=1
+      continue ;;
+  esac
+  if git show ":$f" 2>/dev/null | grep -I -q -E '(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{10,}|sb_secret_[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----'; then
+    echo "[X] 检测到疑似密钥或私钥，已拦截: $f"
+    fail=1
+  fi
+  case "$f" in
+    *.md|*.example|*.sample|supabase/functions/*|api/*|server/*|backend/*) ;;
+    *)
+      if git show ":$f" 2>/dev/null | grep -I -q -i 'service_role'; then
+        echo "[X] 前端或非服务端文件中出现 service_role（此类高权密钥只能放服务器端）: $f"
+        fail=1
+      fi ;;
+  esac
+done
+IFS=$OLDIFS
+if [ "$fail" -ne 0 ]; then
+  echo "提交已拦截：请把密钥放入 .env 文件（已被忽略不会提交），代码中改为读取环境变量后重新提交。"
+  exit 1
+fi
+if [ -f .githooks/verify-command ]; then
+  cmd=$(head -n 1 .githooks/verify-command | tr -d '\r')
+  if [ -n "$cmd" ]; then
+    echo "-> 运行一键检查: $cmd"
+    if ! sh -c "$cmd"; then
+      echo "[X] 一键检查未通过，本次不存档。请先修好后再提交。"
+      exit 1
+    fi
+  fi
+fi
+exit 0
