@@ -1,11 +1,41 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { DEFAULT_TOPIC } from '@core/entryEdit'
 import { extractTopics } from '@core/format'
-import type { EntryKind, NavView, VaultSnapshot, VaultSubDir } from '@core/types'
+import type {
+  EntryDraft,
+  EntryKind,
+  EntryPatch,
+  NavView,
+  VaultEntry,
+  VaultSnapshot,
+  VaultSubDir
+} from '@core/types'
 import { CommandPalette } from './components/CommandPalette'
 import { BrandMarkIcon } from './components/Icons'
 import { LibraryView } from './components/LibraryView'
+import { NewEntryModal } from './components/NewEntryModal'
 import { PlaceholderView } from './components/PlaceholderView'
 import { Sidebar } from './components/Sidebar'
+import { TrashModal } from './components/TrashModal'
+
+interface ToastState {
+  id: number
+  message: string
+  undo?: () => void
+}
+
+const UNDO_TOAST_MS = 5000
+const INFO_TOAST_MS = 2400
+let toastSeq = 0
+
+function toUserMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback
+  const cleaned = err.message
+    .replace(/^Error invoking remote method '[^']*':\s*/, '')
+    .replace(/^Error:\s*/, '')
+    .trim()
+  return cleaned || fallback
+}
 
 export function App() {
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null)
@@ -17,14 +47,20 @@ export function App() {
   const [search, setSearch] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [cmdOpen, setCmdOpen] = useState(false)
-  const [toastMsg, setToastMsg] = useState<string | null>(null)
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [newOpen, setNewOpen] = useState(false)
+  const [trashOpen, setTrashOpen] = useState(false)
+  const [toast, setToast] = useState<ToastState | null>(null)
 
-  const showToast = useCallback((message: string) => {
-    setToastMsg(message)
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
-    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2400)
+  const showToast = useCallback((message: string, undo?: () => void) => {
+    toastSeq += 1
+    setToast({ id: toastSeq, message, undo })
   }, [])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), toast.undo ? UNDO_TOAST_MS : INFO_TOAST_MS)
+    return () => clearTimeout(timer)
+  }, [toast])
 
   useEffect(() => {
     let active = true
@@ -90,6 +126,101 @@ export function App() {
     setSearch('')
     setSelectedId(entryId)
   }, [])
+
+  const topicNames = useMemo(() => topics.map((topic) => topic.name), [topics])
+  const trashCount = snapshot?.trash.length ?? 0
+
+  /** Make sure the entry is visible and selected after it is created, restored or edited. */
+  const revealEntry = useCallback((entry: VaultEntry) => {
+    setView('library')
+    setTopicFilter((prev) => (prev === 'all' ? 'all' : entry.topic))
+    setKindFilter((prev) => (prev === 'all' || prev === entry.kind ? prev : 'all'))
+    setSearch('')
+    setSelectedId(entry.id)
+  }, [])
+
+  const handleCreate = useCallback(
+    async (draft: EntryDraft): Promise<boolean> => {
+      try {
+        const { entry, snapshot: next } = await window.forgeApi.createEntry(draft)
+        setSnapshot(next)
+        revealEntry(entry)
+        showToast('已存入经验库')
+        return true
+      } catch (err) {
+        showToast(toUserMessage(err, '保存失败，请重试'))
+        return false
+      }
+    },
+    [revealEntry, showToast]
+  )
+
+  const handleUpdate = useCallback(
+    async (id: string, patch: EntryPatch): Promise<boolean> => {
+      try {
+        const { entry, changed, snapshot: next } = await window.forgeApi.updateEntry(id, patch)
+        setSnapshot(next)
+        revealEntry(entry)
+        showToast(changed ? '已保存修改' : '没有改动')
+        return true
+      } catch (err) {
+        showToast(toUserMessage(err, '保存失败，请重试'))
+        return false
+      }
+    },
+    [revealEntry, showToast]
+  )
+
+  const handleToggleOutdated = useCallback(
+    async (entry: VaultEntry) => {
+      try {
+        const { entry: updated, snapshot: next } = await window.forgeApi.updateEntry(entry.id, {
+          outdated: !entry.outdated
+        })
+        setSnapshot(next)
+        showToast(updated.outdated ? '已标为失效，Agent 将自动跳过此条' : '已恢复生效')
+      } catch (err) {
+        showToast(toUserMessage(err, '操作失败，请重试'))
+      }
+    },
+    [showToast]
+  )
+
+  const handleRestore = useCallback(
+    async (id: string) => {
+      try {
+        const { result, snapshot: next } = await window.forgeApi.restoreEntry(id)
+        setSnapshot(next)
+        if (result.ok) {
+          revealEntry(result.entry)
+          showToast(`已恢复「${result.entry.title}」`)
+        } else if (result.reason === 'conflict') {
+          showToast('经验库中已存在同名条目，未覆盖；回收站里的副本已保留')
+        } else {
+          showToast('回收站里已找不到这条经验')
+        }
+      } catch (err) {
+        showToast(toUserMessage(err, '恢复失败，请重试'))
+      }
+    },
+    [revealEntry, showToast]
+  )
+
+  const handleDelete = useCallback(
+    async (entry: VaultEntry) => {
+      try {
+        const { snapshot: next } = await window.forgeApi.deleteEntry(entry.id)
+        setSnapshot(next)
+        setSelectedId((prev) => (prev === entry.id ? null : prev))
+        showToast(`已删除「${entry.title}」· 回收站可找回`, () => {
+          void handleRestore(entry.id)
+        })
+      } catch (err) {
+        showToast(toUserMessage(err, '删除失败，请重试'))
+      }
+    },
+    [handleRestore, showToast]
+  )
 
   return (
     <div className="desktop-app">
@@ -169,12 +300,18 @@ export function App() {
               <span className="num hit-metric">
                 {entries.length === 0 ? '尚未沉淀' : `累计避坑 ${totalHits} 次`}
               </span>
+              <button type="button" className="btn" onClick={() => setTrashOpen(true)}>
+                回收站{trashCount > 0 ? ` · ${trashCount}` : ''}
+              </button>
               <button
                 type="button"
                 className="btn"
                 onClick={() => handleOpenVaultDir('root')}
               >
                 打开经验目录
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setNewOpen(true)}>
+                新建经验
               </button>
             </div>
           </div>
@@ -199,7 +336,16 @@ export function App() {
                 onChangeSearch={setSearch}
                 selectedId={selectedId}
                 onSelectEntry={setSelectedId}
-                cmdOpen={cmdOpen}
+                modalOpen={cmdOpen || newOpen || trashOpen}
+                topics={topicNames}
+                onNewEntry={() => setNewOpen(true)}
+                onUpdateEntry={handleUpdate}
+                onToggleOutdated={(entry) => {
+                  void handleToggleOutdated(entry)
+                }}
+                onDeleteEntry={(entry) => {
+                  void handleDelete(entry)
+                }}
                 onOpenVaultDir={() => handleOpenVaultDir('root')}
                 onNotify={showToast}
               />
@@ -221,11 +367,39 @@ export function App() {
         entries={entries}
         onSelectView={setView}
         onJumpToEntry={handleJumpToEntry}
+        onNewEntry={() => setNewOpen(true)}
         onOpenVaultDir={() => handleOpenVaultDir('root')}
       />
 
-      <div className={`toast ${toastMsg ? 'show' : ''}`} role="status">
-        <span>{toastMsg ?? ''}</span>
+      <NewEntryModal
+        open={newOpen}
+        topics={topicNames}
+        defaultTopic={topicFilter === 'all' ? DEFAULT_TOPIC : topicFilter}
+        onClose={() => setNewOpen(false)}
+        onCreate={handleCreate}
+      />
+
+      <TrashModal
+        open={trashOpen}
+        records={snapshot?.trash ?? []}
+        onClose={() => setTrashOpen(false)}
+        onRestore={(id) => {
+          void handleRestore(id)
+        }}
+        onOpenTrashDir={() => handleOpenVaultDir('trash')}
+      />
+
+      <div
+        className={`toast ${toast ? 'show' : ''} ${toast?.undo ? 'counting' : ''}`}
+        role="status"
+      >
+        <span>{toast?.message ?? ''}</span>
+        {toast?.undo && (
+          <button type="button" className="btn btn-sm" onClick={toast.undo}>
+            撤销
+          </button>
+        )}
+        {toast?.undo && <div className="toast-line" key={toast.id} />}
       </div>
     </div>
   )

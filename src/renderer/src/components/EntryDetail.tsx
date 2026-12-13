@@ -4,23 +4,37 @@ import {
   interpolatePlainText,
   parseTemplateSegments
 } from '@core/format'
-import type { VaultEntry } from '@core/types'
+import type { EntryPatch, VaultEntry } from '@core/types'
+import { EntryForm } from './EntryForm'
 import { CheckIcon, CopyIcon, LockIcon } from './Icons'
 
 interface EntryDetailProps {
   entry: VaultEntry | null
+  topics: string[]
   onNotify: (msg: string) => void
+  onUpdateEntry: (id: string, patch: EntryPatch) => Promise<boolean>
+  onToggleOutdated: (entry: VaultEntry) => void
+  onDeleteEntry: (entry: VaultEntry) => void
 }
 
-export function EntryDetail({ entry, onNotify }: EntryDetailProps) {
+export function EntryDetail({
+  entry,
+  topics,
+  onNotify,
+  onUpdateEntry,
+  onToggleOutdated,
+  onDeleteEntry
+}: EntryDetailProps) {
   const [fileIdx, setFileIdx] = useState(0)
   const [diffIdx, setDiffIdx] = useState(0)
   const [copied, setCopied] = useState(false)
+  const [editing, setEditing] = useState(false)
 
   useEffect(() => {
     setFileIdx(0)
     setDiffIdx(0)
     setCopied(false)
+    setEditing(false)
   }, [entry?.id])
 
   if (!entry) {
@@ -38,6 +52,48 @@ export function EntryDetail({ entry, onNotify }: EntryDetailProps) {
   const files = entry.files ?? []
   const hasFiles = files.length > 0
   const activeFile = hasFiles ? files[fileIdx] ?? files[0] : null
+
+  if (editing) {
+    return (
+      <section className="detail-pane">
+        <div className="doc-container view-fade" key={`edit-${entry.id}`}>
+          <div className="doc-top">
+            <div>
+              <h1 className="doc-h1">编辑经验</h1>
+              <p className="doc-sub">
+                保存后立即写回本机经验库；「仅自己看」备注不会出现在可分享的内容里。
+              </p>
+            </div>
+          </div>
+
+          <EntryForm
+            key={`form-${entry.id}-${fileIdx}`}
+            mode="edit"
+            entry={entry}
+            fileIndex={fileIdx}
+            contentLabel={activeFile ? `内容 · ${activeFile.name}` : undefined}
+            initial={{
+              title: entry.title,
+              kind: entry.kind,
+              topic: entry.topic,
+              summary: entry.summary ?? '',
+              content: activeFile ? activeFile.content : entry.body ?? '',
+              privateNote: entry.privateNote ?? ''
+            }}
+            topics={topics}
+            onSubmit={async (result) => {
+              if (result.mode !== 'edit') return false
+              const ok = await onUpdateEntry(entry.id, result.patch)
+              if (ok) setEditing(false)
+              return ok
+            }}
+            onCancel={() => setEditing(false)}
+          />
+        </div>
+      </section>
+    )
+  }
+
   const rawContent = activeFile ? activeFile.content : entry.body ?? ''
   const lineCount = Math.max(1, rawContent.split('\n').length)
   const lineNumbers = Array.from({ length: lineCount }, (_, idx) => idx + 1).join('\n')
@@ -64,6 +120,17 @@ export function EntryDetail({ entry, onNotify }: EntryDetailProps) {
           <div>
             <h1 className="doc-h1">{entry.title}</h1>
             <p className="doc-sub">{entry.summary}</p>
+          </div>
+          <div className="doc-actions">
+            <button type="button" className="btn btn-ghost" onClick={() => setEditing(true)}>
+              编辑
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={() => onToggleOutdated(entry)}>
+              {entry.outdated ? '恢复生效' : '标为失效'}
+            </button>
+            <button type="button" className="btn btn-danger" onClick={() => onDeleteEntry(entry)}>
+              删除
+            </button>
           </div>
         </div>
 

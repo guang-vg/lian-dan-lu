@@ -1,8 +1,23 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'fs/promises'
+import { randomBytes } from 'crypto'
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
+import {
+  applyEntryPatch,
+  buildEntryFromDraft,
+  isSafeEntryId,
+  validateEntryDraft
+} from './entryEdit'
 import { entryToMarkdown } from './format'
 import { createStarterEntries } from './seed'
-import type { VaultEntry, VaultMeta, VaultPaths, VaultSnapshot, VaultSubDir } from './types'
+import type {
+  RestoreResult,
+  TrashRecord,
+  VaultEntry,
+  VaultMeta,
+  VaultPaths,
+  VaultSnapshot,
+  VaultSubDir
+} from './types'
 
 const DEFAULT_META = (now: string): VaultMeta => ({
   schemaVersion: 1,
@@ -39,6 +54,8 @@ export function getVaultSubDirPath(paths: VaultPaths, subDir: VaultSubDir = 'roo
       return paths.skillsDir
     case 'markdown':
       return paths.markdownDir
+    case 'trash':
+      return paths.trashDir
     case 'root':
     default:
       return paths.root
@@ -112,6 +129,14 @@ async function writeEntryFiles(paths: VaultPaths, entry: VaultEntry): Promise<vo
   }
 }
 
+async function removeIfExists(filePath: string): Promise<void> {
+  try {
+    await unlink(filePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+  }
+}
+
 async function readEntriesFromDisk(entriesDir: string): Promise<VaultEntry[]> {
   const names = await readdir(entriesDir)
   const jsonNames = names.filter((n) => n.endsWith('.json')).sort()
@@ -129,7 +154,74 @@ async function readEntriesFromDisk(entriesDir: string): Promise<VaultEntry[]> {
     }
   }
 
+  // Newest created entries first; entries without a creation stamp keep their file-name order.
   return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const aTime = a.entry.createdAt ? Date.parse(a.entry.createdAt) : NaN
+      const bTime = b.entry.createdAt ? Date.parse(b.entry.createdAt) : NaN
+      const aHas = Number.isFinite(aTime)
+      const bHas = Number.isFinite(bTime)
+      if (aHas && bHas) return aTime === bTime ? a.index - b.index : bTime - aTime
+      if (aHas) return -1
+      if (bHas) return 1
+      return a.index - b.index
+    })
+    .map((item) => item.entry)
+}
+
+function isTrashRecord(candidate: unknown, expectedId: string): candidate is TrashRecord {
+  if (!candidate || typeof candidate !== 'object') return false
+  const record = candidate as Partial<TrashRecord>
+  return isValidEntry(record.entry) && record.entry.id === expectedId
+}
+
+/** Read every deleted entry parked in the trash folder, newest deletion first. */
+export async function readTrashRecords(paths: VaultPaths): Promise<TrashRecord[]> {
+  let names: string[] = []
+  try {
+    names = await readdir(paths.trashDir)
+  } catch {
+    return []
+  }
+
+  const records: TrashRecord[] = []
+  for (const name of names.filter((n) => n.endsWith('.json')).sort()) {
+    const expectedId = name.slice(0, -'.json'.length)
+    try {
+      const parsed: unknown = JSON.parse(await readFile(join(paths.trashDir, name), 'utf-8'))
+      if (isTrashRecord(parsed, expectedId)) {
+        records.push({
+          entry: parsed.entry,
+          deletedAt: typeof parsed.deletedAt === 'string' ? parsed.deletedAt : ''
+        })
+      }
+    } catch {
+      // Skip malformed trash files so one corrupted JSON never hides the rest of the trash.
+    }
+  }
+
+  return records.sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''))
+}
+
+async function readEntryFromDisk(paths: VaultPaths, id: string): Promise<VaultEntry | null> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(paths.entriesDir, `${id}.json`), 'utf-8'))
+    return isValidEntry(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+async function generateEntryId(paths: VaultPaths): Promise<string> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const candidate = `lib-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
+    const taken =
+      (await fileExists(join(paths.entriesDir, `${candidate}.json`))) ||
+      (await fileExists(join(paths.trashDir, `${candidate}.json`)))
+    if (!taken) return candidate
+  }
+  throw new Error('无法生成唯一条目编号，请重试')
 }
 
 async function countInboxItems(inboxDir: string): Promise<number> {
@@ -192,8 +284,9 @@ export async function ensureVaultInitialized(rootDir: string): Promise<VaultSnap
     await writeJsonUtf8(paths.metaFile, meta)
   }
 
-  const [entries, inboxCount, skillCount] = await Promise.all([
+  const [entries, trash, inboxCount, skillCount] = await Promise.all([
     readEntriesFromDisk(paths.entriesDir),
+    readTrashRecords(paths),
     countInboxItems(paths.inboxDir),
     countSkills(paths.skillsDir)
   ])
@@ -202,7 +295,78 @@ export async function ensureVaultInitialized(rootDir: string): Promise<VaultSnap
     paths,
     meta,
     entries,
+    trash,
     inboxCount,
     skillCount
   }
+}
+
+/** Create a new entry from validated form input and persist it to the open vault. */
+export async function createEntry(rootDir: string, draftInput: unknown): Promise<VaultEntry> {
+  const paths = resolveVaultPaths(rootDir)
+  const { ok, errors, draft } = validateEntryDraft(draftInput)
+  if (!ok) throw new Error(Object.values(errors)[0] ?? '输入无效')
+
+  await Promise.all([
+    mkdir(paths.entriesDir, { recursive: true }),
+    mkdir(paths.markdownDir, { recursive: true }),
+    mkdir(paths.historyDir, { recursive: true })
+  ])
+
+  const entry = buildEntryFromDraft(draft, await generateEntryId(paths))
+  await writeEntryFiles(paths, entry)
+  return entry
+}
+
+/** Apply a partial edit to an existing entry; a no-op save writes nothing. */
+export async function updateEntry(
+  rootDir: string,
+  id: string,
+  patch: unknown
+): Promise<{ entry: VaultEntry; changed: boolean }> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const paths = resolveVaultPaths(rootDir)
+  const current = await readEntryFromDisk(paths, id)
+  if (!current) throw new Error('条目不存在或已被删除')
+
+  const result = applyEntryPatch(current, patch)
+  if (!result.ok || !result.entry) throw new Error(result.error ?? '修改内容无效')
+  if (result.changed) await writeEntryFiles(paths, result.entry)
+  return { entry: result.entry, changed: result.changed }
+}
+
+/** Move an entry out of the library into the trash folder; its history snapshots are kept for restore. */
+export async function moveEntryToTrash(rootDir: string, id: string): Promise<TrashRecord> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const paths = resolveVaultPaths(rootDir)
+  const entry = await readEntryFromDisk(paths, id)
+  if (!entry) throw new Error('条目不存在或已被删除')
+
+  await mkdir(paths.trashDir, { recursive: true })
+  const record: TrashRecord = { entry, deletedAt: new Date().toISOString() }
+  // Write the trash copy first so a crash mid-delete can never lose the entry.
+  await writeJsonUtf8(join(paths.trashDir, `${id}.json`), record)
+  await removeIfExists(join(paths.entriesDir, `${id}.json`))
+  await removeIfExists(join(paths.markdownDir, `${id}.md`))
+  return record
+}
+
+/** Restore a trashed entry; never overwrites an entry that already exists in the library. */
+export async function restoreEntryFromTrash(rootDir: string, id: string): Promise<RestoreResult> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  const paths = resolveVaultPaths(rootDir)
+
+  let parsed: unknown = null
+  try {
+    parsed = JSON.parse(await readFile(join(paths.trashDir, `${id}.json`), 'utf-8'))
+  } catch {
+    return { ok: false, reason: 'not-found' }
+  }
+  if (!isTrashRecord(parsed, id)) return { ok: false, reason: 'not-found' }
+  if (await fileExists(join(paths.entriesDir, `${id}.json`))) return { ok: false, reason: 'conflict' }
+
+  const record = parsed
+  await writeEntryFiles(paths, record.entry)
+  await removeIfExists(join(paths.trashDir, `${id}.json`))
+  return { ok: true, entry: record.entry }
 }

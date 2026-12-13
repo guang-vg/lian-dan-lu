@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { filterEntries, getKindInfo } from '@core/format'
-import type { EntryKind, VaultEntry } from '@core/types'
+import type { EntryKind, EntryPatch, VaultEntry } from '@core/types'
 import { EntryDetail } from './EntryDetail'
 import { SearchIcon } from './Icons'
 
@@ -13,7 +13,12 @@ interface LibraryViewProps {
   onChangeSearch: (query: string) => void
   selectedId: string | null
   onSelectEntry: (id: string) => void
-  cmdOpen: boolean
+  modalOpen: boolean
+  topics: string[]
+  onNewEntry: () => void
+  onUpdateEntry: (id: string, patch: EntryPatch) => Promise<boolean>
+  onToggleOutdated: (entry: VaultEntry) => void
+  onDeleteEntry: (entry: VaultEntry) => void
   onOpenVaultDir: () => void
   onNotify: (msg: string) => void
 }
@@ -34,7 +39,12 @@ export function LibraryView({
   onChangeSearch,
   selectedId,
   onSelectEntry,
-  cmdOpen,
+  modalOpen,
+  topics,
+  onNewEntry,
+  onUpdateEntry,
+  onToggleOutdated,
+  onDeleteEntry,
   onOpenVaultDir,
   onNotify
 }: LibraryViewProps) {
@@ -77,7 +87,7 @@ export function LibraryView({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (cmdOpen || filtered.length === 0) return
+      if (modalOpen || filtered.length === 0) return
       const activeTag = document.activeElement?.tagName
       if (activeTag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) return
 
@@ -98,16 +108,19 @@ export function LibraryView({
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeEntry?.id, cmdOpen, filtered, onSelectEntry])
+  }, [activeEntry?.id, modalOpen, filtered, onSelectEntry])
 
   if (entries.length === 0) {
     return (
       <div className="empty-view view-fade">
         <h2>经验库当前为空</h2>
         <p>
-          本机开放经验目录已就绪。后续批次将支持直接新建条目，也可由 DeepSeek Harness 或 WorkBuddy 自动投递草稿。
+          本机开放经验目录已就绪。可以先手动记一条；之后 DeepSeek Harness 或 WorkBuddy 也能自动投递草稿。
         </p>
-        <div style={{ marginTop: 8 }}>
+        <div className="empty-actions">
+          <button type="button" className="btn btn-md btn-primary" onClick={onNewEntry}>
+            新建第一条经验
+          </button>
           <button type="button" className="btn btn-md" onClick={onOpenVaultDir}>
             打开本机经验目录
           </button>
@@ -160,9 +173,10 @@ export function LibraryView({
                     <span className="kind-tag">
                       <i className={`k-dot ${info.dotClass}`} />
                       {info.label}
+                      {item.outdated && <span className="entry-flag">已失效</span>}
                     </span>
                     <span className="mono num">
-                      {item.version} · {item.hits}次
+                      {item.version} · {item.hits ?? 0}次
                     </span>
                   </div>
                   <div className="entry-name">{item.title}</div>
@@ -180,7 +194,14 @@ export function LibraryView({
         onMouseDown={handleResizeStart}
       />
 
-      <EntryDetail entry={activeEntry} onNotify={onNotify} />
+      <EntryDetail
+        entry={activeEntry}
+        topics={topics}
+        onNotify={onNotify}
+        onUpdateEntry={onUpdateEntry}
+        onToggleOutdated={onToggleOutdated}
+        onDeleteEntry={onDeleteEntry}
+      />
     </div>
   )
 }

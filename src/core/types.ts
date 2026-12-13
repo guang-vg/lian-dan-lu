@@ -32,10 +32,44 @@ export interface VaultEntry {
   summary: string
   privateNote: string
   history: EntryVersionDiff[]
+  createdAt?: string
   vars?: TemplateVar[]
   files?: TemplateFile[]
   body?: string
 }
+
+/** Fields collected by the new-entry form. */
+export interface EntryDraft {
+  title: string
+  kind: EntryKind
+  topic: string
+  summary: string
+  body: string
+  privateNote: string
+}
+
+/** Partial edit of an existing entry; only provided fields are changed. */
+export interface EntryPatch {
+  title?: string
+  kind?: EntryKind
+  topic?: string
+  summary?: string
+  body?: string
+  privateNote?: string
+  outdated?: boolean
+  fileIndex?: number
+  fileContent?: string
+}
+
+/** A deleted entry parked in the local trash folder, waiting for restore. */
+export interface TrashRecord {
+  entry: VaultEntry
+  deletedAt: string
+}
+
+export type RestoreResult =
+  | { ok: true; entry: VaultEntry }
+  | { ok: false; reason: 'not-found' | 'conflict' }
 
 export interface VaultSettings {
   backupReminderInterval: number
@@ -66,8 +100,9 @@ export interface VaultSnapshot {
   paths: VaultPaths
   meta: VaultMeta
   entries: VaultEntry[]
+  trash: TrashRecord[]
   inboxCount: number
   skillCount: number
 }
 
-export type VaultSubDir = 'root' | 'inbox' | 'skills' | 'markdown'
+export type VaultSubDir = 'root' | 'inbox' | 'skills' | 'markdown' | 'trash'

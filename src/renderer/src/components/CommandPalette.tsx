@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { buildSearchHaystack } from '@core/format'
 import type { NavView, VaultEntry } from '@core/types'
 import { SearchIcon } from './Icons'
 
@@ -6,6 +7,8 @@ export interface CommandItem {
   id: string
   label: string
   hint: string
+  /** Hidden full-text keywords so Ctrl+K can find an entry by what is written inside it. */
+  keywords?: string
   run: () => void
 }
 
@@ -15,6 +18,7 @@ interface CommandPaletteProps {
   entries: VaultEntry[]
   onSelectView: (view: NavView) => void
   onJumpToEntry: (entryId: string) => void
+  onNewEntry: () => void
   onOpenVaultDir: () => void
 }
 
@@ -24,6 +28,7 @@ export function CommandPalette({
   entries,
   onSelectView,
   onJumpToEntry,
+  onNewEntry,
   onOpenVaultDir
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
@@ -57,6 +62,12 @@ export function CommandPalette({
         run: () => onSelectView('agents')
       },
       {
+        id: 'new-entry',
+        label: '新建经验条目',
+        hint: '手动补记一条经验',
+        run: onNewEntry
+      },
+      {
         id: 'open-vault',
         label: '打开本机开放经验目录',
         hint: '在文件资源管理器中查看',
@@ -66,14 +77,17 @@ export function CommandPalette({
         id: `entry-${entry.id}`,
         label: `打开：${entry.title}`,
         hint: `${entry.topic} · ${entry.version}`,
+        keywords: buildSearchHaystack(entry),
         run: () => onJumpToEntry(entry.id)
       }))
     ]
 
     const q = query.trim().toLowerCase()
     if (!q) return base
-    return base.filter((cmd) => `${cmd.label} ${cmd.hint}`.toLowerCase().includes(q))
-  }, [entries, onJumpToEntry, onOpenVaultDir, onSelectView, query])
+    return base.filter((cmd) =>
+      `${cmd.label} ${cmd.hint} ${cmd.keywords ?? ''}`.toLowerCase().includes(q)
+    )
+  }, [entries, onJumpToEntry, onNewEntry, onOpenVaultDir, onSelectView, query])
 
   useEffect(() => {
     if (!open) {

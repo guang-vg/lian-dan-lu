@@ -1,11 +1,24 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'path'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import { ensureVaultInitialized, getVaultSubDirPath } from '../core/vault'
+import { isSafeEntryId } from '../core/entryEdit'
+import {
+  createEntry,
+  ensureVaultInitialized,
+  getVaultSubDirPath,
+  moveEntryToTrash,
+  restoreEntryFromTrash,
+  updateEntry
+} from '../core/vault'
 import type { VaultSubDir } from '../core/types'
 import icon from '../../resources/icon.png?asset'
 
-const ALLOWED_SUBDIRS = new Set<VaultSubDir>(['root', 'inbox', 'skills', 'markdown'])
+const ALLOWED_SUBDIRS = new Set<VaultSubDir>(['root', 'inbox', 'skills', 'markdown', 'trash'])
+
+function requireEntryId(id: unknown): string {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  return id
+}
 
 function resolveVaultRoot(): string {
   const custom = process.env['LIANDANLU_VAULT_DIR']?.trim()
@@ -85,6 +98,26 @@ app.whenReady().then(async () => {
     const targetPath = getVaultSubDirPath(snapshot.paths, safeSubDir)
     const errMsg = await shell.openPath(targetPath)
     return { ok: errMsg === '', path: targetPath }
+  })
+
+  ipcMain.handle('vault:createEntry', async (_, draft: unknown) => {
+    const entry = await createEntry(vaultRoot, draft)
+    return { entry, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('vault:updateEntry', async (_, id: unknown, patch: unknown) => {
+    const { entry, changed } = await updateEntry(vaultRoot, requireEntryId(id), patch)
+    return { entry, changed, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('vault:deleteEntry', async (_, id: unknown) => {
+    const record = await moveEntryToTrash(vaultRoot, requireEntryId(id))
+    return { record, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('vault:restoreEntry', async (_, id: unknown) => {
+    const result = await restoreEntryFromTrash(vaultRoot, requireEntryId(id))
+    return { result, snapshot: await ensureVaultInitialized(vaultRoot) }
   })
 
   ipcMain.handle('app:version', () => app.getVersion())

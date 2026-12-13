@@ -1,11 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { VaultSubDir } from '../core/types'
+import type { EntryDraft, EntryPatch, VaultSubDir } from '../core/types'
 import type { ForgeApi } from './api'
 
 const forgeApi: ForgeApi = {
   getVaultSnapshot: () => ipcRenderer.invoke('vault:snapshot'),
   openVaultDirectory: (subDir?: VaultSubDir) => ipcRenderer.invoke('vault:openDir', subDir),
-  getAppVersion: () => ipcRenderer.invoke('app:version')
+  getAppVersion: () => ipcRenderer.invoke('app:version'),
+  createEntry: (draft: EntryDraft) => ipcRenderer.invoke('vault:createEntry', draft),
+  updateEntry: (id: string, patch: EntryPatch) => ipcRenderer.invoke('vault:updateEntry', id, patch),
+  deleteEntry: (id: string) => ipcRenderer.invoke('vault:deleteEntry', id),
+  restoreEntry: (id: string) => ipcRenderer.invoke('vault:restoreEntry', id)
 }
 
 if (process.contextIsolated) {

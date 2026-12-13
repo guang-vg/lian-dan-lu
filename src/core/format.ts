@@ -16,20 +16,29 @@ export function getKindInfo(kind: EntryKind): KindDisplayInfo {
   return KIND_INFO_MAP[kind] ?? KIND_INFO_MAP.pitfall
 }
 
-/** Filter entries by topic, kind, and search query. */
+/** Flatten every user-visible text of an entry into one lowercase haystack for instant search. */
+export function buildSearchHaystack(entry: VaultEntry): string {
+  const parts = [entry.title, entry.summary, entry.topic, entry.body ?? '', entry.privateNote ?? '']
+  for (const file of entry.files ?? []) {
+    parts.push(file.name, file.content)
+  }
+  return parts.join('\n').toLowerCase()
+}
+
+/** Filter entries by topic, kind, and search query (all whitespace-separated terms must match). */
 export function filterEntries(
   entries: VaultEntry[],
   topicFilter: string,
   kindFilter: 'all' | EntryKind,
   query: string
 ): VaultEntry[] {
-  const q = query.trim().toLowerCase()
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   return entries.filter((entry) => {
     if (topicFilter !== 'all' && entry.topic !== topicFilter) return false
     if (kindFilter !== 'all' && entry.kind !== kindFilter) return false
-    if (!q) return true
-    const haystack = `${entry.title} ${entry.summary} ${entry.topic}`.toLowerCase()
-    return haystack.includes(q)
+    if (terms.length === 0) return true
+    const haystack = buildSearchHaystack(entry)
+    return terms.every((term) => haystack.includes(term))
   })
 }
 

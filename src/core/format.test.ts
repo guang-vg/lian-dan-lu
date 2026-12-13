@@ -19,6 +19,16 @@ describe('core formatting and filtering helpers', () => {
     expect(filterEntries(entries, '学习复盘', 'template', '')).toHaveLength(0)
   })
 
+  it('searches title, summary, topic, body, file content and private note; every term must match', () => {
+    const entries = createStarterEntries()
+    expect(filterEntries(entries, 'all', 'all', 'UTF-8')).toHaveLength(2)
+    expect(filterEntries(entries, 'all', 'all', 'OUT.mkdir')).toHaveLength(1)
+    expect(filterEntries(entries, 'all', 'all', '内网代理')).toHaveLength(1)
+    expect(filterEntries(entries, 'all', 'all', 'python 启动')).toHaveLength(1)
+    expect(filterEntries(entries, 'all', 'all', 'python 学习')).toHaveLength(0)
+    expect(filterEntries(entries, 'Windows 发给朋友', 'pitfall', 'UTF-8')).toHaveLength(1)
+  })
+
   it('aggregates topics with counts preserving order', () => {
     const topics = extractTopics(createStarterEntries())
     expect(topics).toEqual([
