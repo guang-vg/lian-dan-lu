@@ -1,34 +1,63 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { unlinkSync, watch } from 'fs'
 import { stat } from 'fs/promises'
 import { dirname, isAbsolute, join } from 'path'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { isSafeEntryId } from '../core/entryEdit'
+import { isSafeVersionLabel } from '../core/history'
+import { isDraftFileName } from '../core/inbox'
+import { isSafeQueueFileName } from '../core/queue'
 import { suggestSaveFileName } from '../core/template'
 import {
+  acceptInboxDraft,
+  addQueueFiles,
   createEntry,
   ensureVaultInitialized,
   generateEntryFiles,
   getVaultSubDirPath,
   moveEntryToTrash,
+  purgeInboxDraft,
+  purgeQueueFile,
   readEntry,
+  readEntryVersion,
+  readInboxState,
   recordEntryReuse,
+  resolveVaultPaths,
   restoreEntryFromTrash,
+  rollbackEntryVersion,
   saveEntryFile,
   updateEntry
 } from '../core/vault'
 import type { VaultSubDir } from '../core/types'
 import icon from '../../resources/icon.png?asset'
 
-const ALLOWED_SUBDIRS = new Set<VaultSubDir>(['root', 'inbox', 'skills', 'markdown', 'trash'])
+const ALLOWED_SUBDIRS = new Set<VaultSubDir>([
+  'root',
+  'inbox',
+  'queue',
+  'skills',
+  'markdown',
+  'trash'
+])
 
 /** Test-only seam: when set, the native pickers are answered with paths inside this directory. */
 const E2E_OUTPUT_DIR = process.env['LIANDANLU_E2E_OUTPUT_DIR']?.trim() || ''
+/** Test-only seam: when set, the queue file picker is answered with these paths (separated by `;`). */
+const E2E_QUEUE_FILES = (process.env['LIANDANLU_E2E_QUEUE_FILES']?.trim() || '')
+  .split(';')
+  .map((item) => item.trim())
+  .filter(Boolean)
 let lastOutputDir = ''
 
 function requireEntryId(id: unknown): string {
   if (!isSafeEntryId(id)) throw new Error('条目编号无效')
   return id
+}
+
+function requireVersionLabel(ver: unknown): string {
+  if (!isSafeVersionLabel(ver)) throw new Error('版本号无效')
+  return ver
 }
 
 function requireRequestObject(payload: unknown): Record<string, unknown> {
@@ -82,6 +111,79 @@ async function pickSavePath(
     : await dialog.showSaveDialog(options)
   if (result.canceled || !result.filePath) return null
   return result.filePath
+}
+
+async function pickQueueFiles(parent: BrowserWindow | null): Promise<string[] | null> {
+  if (E2E_QUEUE_FILES.length > 0) return E2E_QUEUE_FILES
+  const options: OpenDialogOptions = {
+    title: '选择要加入待消化队列的文件',
+    buttonLabel: '加入队列',
+    defaultPath: defaultOutputDir(),
+    properties: ['openFile', 'multiSelections']
+  }
+  const result = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths
+}
+
+/**
+ * Tell the window when an Agent (or the user) changes the inbox or queue folders, so new drafts
+ * appear on their own. Watching is best effort; the UI also refreshes when the view is opened.
+ */
+function watchOpenFolders(vaultRoot: string, getWindow: () => BrowserWindow | null): void {
+  const paths = resolveVaultPaths(vaultRoot)
+  let timer: NodeJS.Timeout | null = null
+  const notify = (): void => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      const target = getWindow()
+      if (target && !target.isDestroyed()) target.webContents.send('vault:changed')
+    }, 250)
+  }
+
+  for (const dir of [paths.inboxDir, paths.queueDir]) {
+    try {
+      watch(dir, { persistent: false }, notify)
+    } catch {
+      // A folder that cannot be watched simply falls back to the manual refresh.
+    }
+  }
+}
+
+function removeNamedFiles(
+  dir: string,
+  names: unknown,
+  isSafe: (name: unknown) => name is string
+): number {
+  if (!Array.isArray(names)) return 0
+  let removed = 0
+  for (const name of names) {
+    if (!isSafe(name)) continue
+    try {
+      unlinkSync(join(dir, name))
+      removed += 1
+    } catch {
+      // Already gone or temporarily locked; nothing else to do while the window is closing.
+    }
+  }
+  return removed
+}
+
+/**
+ * Finish pending discards right before the window closes, so a draft the user threw away does
+ * not come back on the next launch. Runs synchronously because the page is already unloading.
+ */
+function purgeDiscardedNow(vaultRoot: string, payload: unknown): { inbox: number; queue: number } {
+  const request =
+    payload && typeof payload === 'object' ? (payload as { inbox?: unknown; queue?: unknown }) : {}
+  const paths = resolveVaultPaths(vaultRoot)
+  return {
+    inbox: removeNamedFiles(paths.inboxDir, request.inbox, isDraftFileName),
+    queue: removeNamedFiles(paths.queueDir, request.queue, isSafeQueueFileName)
+  }
 }
 
 function resolveVaultRoot(): string {
@@ -240,7 +342,61 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('app:version', () => app.getVersion())
 
+  ipcMain.handle('inbox:state', async () => readInboxState(vaultRoot))
+
+  ipcMain.handle('inbox:accept', async (_, fileName: unknown) => {
+    const { entry, removed } = await acceptInboxDraft(vaultRoot, fileName)
+    return {
+      entry,
+      removed,
+      state: await readInboxState(vaultRoot),
+      snapshot: await ensureVaultInitialized(vaultRoot)
+    }
+  })
+
+  ipcMain.handle('inbox:purge', async (_, fileName: unknown) => {
+    const removed = await purgeInboxDraft(vaultRoot, fileName)
+    return { removed, state: await readInboxState(vaultRoot) }
+  })
+
+  ipcMain.handle('queue:add', async (_, sourcePaths: unknown) => {
+    const outcomes = await addQueueFiles(vaultRoot, sourcePaths)
+    return { outcomes, state: await readInboxState(vaultRoot) }
+  })
+
+  ipcMain.handle('queue:pick', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const sourcePaths = await pickQueueFiles(parent)
+    if (!sourcePaths) return { cancelled: true }
+    const outcomes = await addQueueFiles(vaultRoot, sourcePaths)
+    return { cancelled: false, outcomes, state: await readInboxState(vaultRoot) }
+  })
+
+  ipcMain.handle('queue:purge', async (_, fileName: unknown) => {
+    const removed = await purgeQueueFile(vaultRoot, fileName)
+    return { removed, state: await readInboxState(vaultRoot) }
+  })
+
+  ipcMain.handle('vault:readVersion', async (_, id: unknown, ver: unknown) => {
+    const entry = await readEntryVersion(vaultRoot, requireEntryId(id), requireVersionLabel(ver))
+    return entry ? { found: true, entry } : { found: false }
+  })
+
+  ipcMain.handle('vault:rollback', async (_, id: unknown, ver: unknown) => {
+    const entry = await rollbackEntryVersion(
+      vaultRoot,
+      requireEntryId(id),
+      requireVersionLabel(ver)
+    )
+    return { entry, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.on('vault:purgeSync', (event, payload: unknown) => {
+    event.returnValue = purgeDiscardedNow(vaultRoot, payload)
+  })
+
   createWindow()
+  watchOpenFolders(vaultRoot, () => BrowserWindow.getAllWindows()[0] ?? null)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

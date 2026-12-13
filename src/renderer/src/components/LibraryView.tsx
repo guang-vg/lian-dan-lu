@@ -36,6 +36,8 @@ interface LibraryViewProps {
   ) => Promise<SaveFileResponse>
   onOpenDirectory: (targetPath: string) => void
   onOpenVaultDir: () => void
+  onLoadVersion: (entryId: string, ver: string) => Promise<{ found: boolean; entry?: VaultEntry }>
+  onRollback: (entryId: string, ver: string) => Promise<boolean>
   onNotify: (msg: string) => void
 }
 
@@ -67,6 +69,8 @@ export function LibraryView({
   onSaveFile,
   onOpenDirectory,
   onOpenVaultDir,
+  onLoadVersion,
+  onRollback,
   onNotify
 }: LibraryViewProps) {
   const [masterWidth, setMasterWidth] = useState(304)
@@ -227,6 +231,8 @@ export function LibraryView({
         onGenerate={onGenerate}
         onSaveFile={onSaveFile}
         onOpenDirectory={onOpenDirectory}
+        onLoadVersion={onLoadVersion}
+        onRollback={onRollback}
       />
     </div>
   )

@@ -3,6 +3,8 @@ import type {
   EntryPatch,
   GenerateRequest,
   GenerateResponse,
+  InboxState,
+  QueueAddOutcome,
   RestoreResult,
   ReuseResponse,
   SaveFileRequest,
@@ -34,6 +36,51 @@ export interface RestoreEntryResult {
   snapshot: VaultSnapshot
 }
 
+export interface AcceptInboxResult {
+  entry: VaultEntry
+  /** False when the draft file could not be removed and is still sitting in the inbox. */
+  removed: boolean
+  state: InboxState
+  snapshot: VaultSnapshot
+}
+
+export interface PurgeResult {
+  /** False when the file was already gone. */
+  removed: boolean
+  state: InboxState
+}
+
+export interface QueueAddResult {
+  outcomes: QueueAddOutcome[]
+  state: InboxState
+}
+
+export interface PickQueueResult {
+  cancelled: boolean
+  outcomes?: QueueAddOutcome[]
+  state?: InboxState
+}
+
+export interface EntryVersionResult {
+  found: boolean
+  entry?: VaultEntry
+}
+
+export interface RollbackResult {
+  entry: VaultEntry
+  snapshot: VaultSnapshot
+}
+
+export interface PurgeRequest {
+  inbox: string[]
+  queue: string[]
+}
+
+export interface PurgeCount {
+  inbox: number
+  queue: number
+}
+
 export interface ForgeApi {
   getVaultSnapshot: () => Promise<VaultSnapshot>
   openVaultDirectory: (subDir?: VaultSubDir) => Promise<{ ok: boolean; path: string }>
@@ -46,6 +93,20 @@ export interface ForgeApi {
   saveTemplateFile: (request: SaveFileRequest) => Promise<SaveFileResponse>
   recordTemplateReuse: (entryId: string) => Promise<ReuseResponse>
   openDirectory: (targetPath: string) => Promise<{ ok: boolean }>
+  getInboxState: () => Promise<InboxState>
+  acceptInboxDraft: (fileName: string) => Promise<AcceptInboxResult>
+  purgeInboxDraft: (fileName: string) => Promise<PurgeResult>
+  addQueueFiles: (sourcePaths: string[]) => Promise<QueueAddResult>
+  pickQueueFiles: () => Promise<PickQueueResult>
+  purgeQueueFile: (fileName: string) => Promise<PurgeResult>
+  getEntryVersion: (entryId: string, ver: string) => Promise<EntryVersionResult>
+  rollbackEntry: (entryId: string, ver: string) => Promise<RollbackResult>
+  /** Real paths of files the user dropped onto the window. */
+  getDroppedPaths: (files: File[]) => string[]
+  /** Subscribe to "the inbox or queue folder changed on disk"; returns an unsubscribe function. */
+  onVaultChanged: (listener: () => void) => () => void
+  /** Synchronously finish pending discards while the window is closing. */
+  purgeFilesNow: (request: PurgeRequest) => PurgeCount
 }
 
 declare global {

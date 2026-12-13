@@ -1,4 +1,5 @@
-import type { EntryDraft, EntryKind, EntryPatch, VaultEntry } from './types'
+import type { EntryDraft, EntryKind, EntryPatch, TemplateFile, TemplateVar, VaultEntry } from './types'
+import { bumpEntryVersion, diffContentFields } from './history'
 import { validateTemplateVars } from './template'
 
 export const DEFAULT_TOPIC = '日常沉淀'
@@ -9,8 +10,16 @@ const MAX_TITLE_LEN = 120
 const MAX_TOPIC_LEN = 40
 const MAX_SUMMARY_LEN = 300
 const MAX_NOTE_LEN = 2000
-const MAX_CONTENT_LEN = 200_000
+export const MAX_CONTENT_LEN = 200_000
 const AUTO_SUMMARY_LEN = 60
+
+/** Optional parts a new entry can carry besides the form fields (used by inbox drafts). */
+export interface EntryBuildExtras {
+  vars?: TemplateVar[]
+  files?: TemplateFile[]
+  /** Version note of the v1 record; defaults to a manually created entry. */
+  note?: string
+}
 
 export interface EntryDraftErrors {
   title?: string
@@ -112,10 +121,12 @@ export function validateEntryDraft(input: unknown): DraftValidation {
 export function buildEntryFromDraft(
   draft: EntryDraft,
   id: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  extras: EntryBuildExtras = {}
 ): VaultEntry {
   const stamp = todayStamp(now)
-  return {
+  const files = extras.files ?? []
+  const entry: VaultEntry = {
     id,
     kind: draft.kind,
     topic: draft.topic,
@@ -125,11 +136,24 @@ export function buildEntryFromDraft(
     createdAt: now.toISOString(),
     outdated: false,
     title: draft.title,
-    summary: draft.summary || summarizeContent(draft.body),
+    summary: draft.summary || summarizeContent(files.length > 0 ? files[0].content : draft.body),
     privateNote: draft.privateNote,
-    history: [{ ver: 'v1', date: stamp, note: '手动新建入库', del: '- 无', add: '+ 新增条目' }],
-    body: draft.body
+    history: [
+      {
+        ver: 'v1',
+        date: stamp,
+        note: extras.note ?? '手动新建入库',
+        del: '- 无',
+        add: '+ 新增条目'
+      }
+    ]
   }
+
+  if (files.length > 0) entry.files = files.map((file) => ({ ...file }))
+  else entry.body = draft.body
+  if ((extras.vars ?? []).length > 0) entry.vars = (extras.vars ?? []).map((v) => ({ ...v }))
+
+  return entry
 }
 
 function reject(error: string): PatchApplication {
@@ -224,6 +248,9 @@ export function applyEntryPatch(
   const unchanged = JSON.stringify({ ...next, updated: current.updated }) === JSON.stringify(current)
   if (unchanged) return { ok: true, changed: false, entry: current }
 
-  next.updated = todayStamp(now)
-  return { ok: true, changed: true, entry: next }
+  const stamp = todayStamp(now)
+  const fields = diffContentFields(current, next)
+  // Only a real content edit creates a new version; fill-in values and the outdated flag do not.
+  const versioned = fields.length > 0 ? bumpEntryVersion(current, next, fields, stamp) : next
+  return { ok: true, changed: true, entry: { ...versioned, updated: stamp } }
 }

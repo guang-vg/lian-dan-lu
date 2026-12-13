@@ -1,17 +1,24 @@
-import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, utimes, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { todayStamp } from './entryEdit'
 import {
+  acceptInboxDraft,
+  addQueueFiles,
   createEntry,
   ensureVaultInitialized,
   generateEntryFiles,
   getVaultSubDirPath,
   moveEntryToTrash,
+  purgeInboxDraft,
+  purgeQueueFile,
+  readEntryVersion,
+  readInboxState,
   recordEntryReuse,
   resolveVaultPaths,
   restoreEntryFromTrash,
+  rollbackEntryVersion,
   saveEntryFile,
   updateEntry
 } from './vault'
@@ -90,6 +97,7 @@ describe('ensureVaultInitialized', () => {
     const paths = resolveVaultPaths('C:\\VaultTest')
     expect(getVaultSubDirPath(paths, 'root')).toBe(paths.root)
     expect(getVaultSubDirPath(paths, 'inbox')).toBe(paths.inboxDir)
+    expect(getVaultSubDirPath(paths, 'queue')).toBe(paths.queueDir)
     expect(getVaultSubDirPath(paths, 'skills')).toBe(paths.skillsDir)
     expect(getVaultSubDirPath(paths, 'markdown')).toBe(paths.markdownDir)
     expect(getVaultSubDirPath(paths, 'trash')).toBe(paths.trashDir)
@@ -401,5 +409,343 @@ describe('template reuse: counting, single-file save and skeleton generation', (
 
     expect(saved.unfilled).toEqual(['学习主题'])
     expect(await readFile(saved.path, 'utf-8')).toContain('# 《{{学习主题}}》速通卡（2026-12-13）')
+  })
+})
+
+describe('AI inbox: drafts delivered by an Agent', () => {
+  it('lists readable drafts and unreadable files, newest first', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const now = Date.now()
+
+    await writeFile(
+      join(paths.inboxDir, 'older.json'),
+      JSON.stringify({ title: '旧草稿', body: '旧正文', agent: 'A' }),
+      'utf-8'
+    )
+    await writeFile(
+      join(paths.inboxDir, 'newer.md'),
+      '---\ntitle: 新草稿\ntopic: 专题\n---\n新正文',
+      'utf-8'
+    )
+    await writeFile(join(paths.inboxDir, 'broken.json'), '{oops', 'utf-8')
+    await writeFile(join(paths.inboxDir, 'notes.pdf'), 'x', 'utf-8')
+
+    const stamp = async (name: string, secondsAgo: number): Promise<void> => {
+      const when = new Date(now - secondsAgo * 1000)
+      await utimes(join(paths.inboxDir, name), when, when)
+    }
+    await stamp('newer.md', 10)
+    await stamp('broken.json', 30)
+    await stamp('older.json', 60)
+
+    const state = await readInboxState(root)
+    expect(state.inbox.map((item) => item.fileName)).toEqual([
+      'newer.md',
+      'broken.json',
+      'older.json'
+    ])
+    expect(state.inbox[0]).toMatchObject({
+      ok: true,
+      format: 'markdown',
+      draft: { title: '新草稿', topic: '专题', body: '新正文' }
+    })
+    expect(state.inbox[1]).toMatchObject({ ok: false, reason: '不是有效的 JSON 格式' })
+    expect(state.inbox[2]).toMatchObject({ ok: true, format: 'json', meta: { agent: 'A' } })
+    expect(state.queue).toEqual([])
+    expect((await ensureVaultInitialized(root)).inboxCount).toBe(3)
+  })
+
+  it('turns a draft into a real entry and removes the draft file', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    await writeFile(
+      join(paths.inboxDir, 'draft.json'),
+      JSON.stringify({
+        title: '双击闪退修复',
+        kind: 'pitfall',
+        topic: 'Windows 发给朋友',
+        summary: '入口加 pause',
+        body: '入口加 pause',
+        privateNote: '只给自己看',
+        agent: 'DeepSeek Harness'
+      }),
+      'utf-8'
+    )
+
+    const { entry, removed } = await acceptInboxDraft(root, 'draft.json')
+    expect(removed).toBe(true)
+    expect(entry).toMatchObject({
+      version: 'v1',
+      hits: 0,
+      outdated: false,
+      title: '双击闪退修复',
+      topic: 'Windows 发给朋友',
+      summary: '入口加 pause',
+      body: '入口加 pause',
+      privateNote: '只给自己看'
+    })
+    expect(entry.history[0]).toMatchObject({
+      ver: 'v1',
+      note: '由 DeepSeek Harness 投递草稿转正'
+    })
+    expect(await readdir(paths.inboxDir)).not.toContain('draft.json')
+
+    const onDisk = JSON.parse(await readFile(join(paths.entriesDir, `${entry.id}.json`), 'utf-8'))
+    expect(onDisk.title).toBe('双击闪退修复')
+    const md = await readFile(join(paths.markdownDir, `${entry.id}.md`), 'utf-8')
+    expect(md).toContain('# 双击闪退修复')
+    expect(md).not.toContain('只给自己看')
+    expect(await readdir(join(paths.historyDir, entry.id))).toEqual(['v1.json'])
+
+    const snapshot = await ensureVaultInitialized(root)
+    expect(snapshot.entries).toHaveLength(4)
+    expect(snapshot.entries[0]?.id).toBe(entry.id)
+    expect(snapshot.inboxCount).toBe(0)
+  })
+
+  it('accepts a multi-file template draft with fill-in variables', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    await writeFile(
+      join(paths.inboxDir, 'skeleton.json'),
+      JSON.stringify({
+        title: '脚本骨架',
+        kind: 'template',
+        topic: 'Windows 发给朋友',
+        files: [
+          { name: 'main.py', content: 'print("{{项目名}}")' },
+          { name: 'README.md', content: '# {{项目名}}' }
+        ],
+        vars: [{ key: '项目名', value: '报销' }]
+      }),
+      'utf-8'
+    )
+
+    const { entry } = await acceptInboxDraft(root, 'skeleton.json')
+    expect(entry.files).toEqual([
+      { name: 'main.py', content: 'print("{{项目名}}")' },
+      { name: 'README.md', content: '# {{项目名}}' }
+    ])
+    expect(entry.vars).toEqual([{ key: '项目名', value: '报销' }])
+    expect(entry.body).toBeUndefined()
+    expect(entry.history[0].note).toBe('由 AI 收件箱草稿转正')
+    expect(await readFile(join(paths.markdownDir, `${entry.id}.md`), 'utf-8')).toContain('## 模板文件')
+  })
+
+  it('refuses unreadable drafts, missing files and unsafe names without touching the library', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    await writeFile(join(paths.inboxDir, 'broken.json'), '{oops', 'utf-8')
+
+    await expect(acceptInboxDraft(root, 'broken.json')).rejects.toThrow(
+      '无法收入：不是有效的 JSON 格式'
+    )
+    await expect(acceptInboxDraft(root, 'missing.json')).rejects.toThrow(
+      '这条草稿已被处理或已不存在'
+    )
+    await expect(acceptInboxDraft(root, '../draft.json')).rejects.toThrow('草稿文件名无效')
+    await expect(acceptInboxDraft(root, 'notes.pdf')).rejects.toThrow('草稿文件名无效')
+
+    expect((await readdir(paths.entriesDir)).sort()).toEqual([
+      'lib-1.json',
+      'lib-2.json',
+      'lib-3.json'
+    ])
+    expect(await readdir(paths.inboxDir)).toEqual(['broken.json'])
+  })
+
+  it('permanently deletes a discarded draft and reports a missing one', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    await writeFile(
+      join(paths.inboxDir, 'a.json'),
+      JSON.stringify({ title: 'a', body: 'a' }),
+      'utf-8'
+    )
+
+    expect(await purgeInboxDraft(root, 'a.json')).toBe(true)
+    expect(await readdir(paths.inboxDir)).not.toContain('a.json')
+    expect(await purgeInboxDraft(root, 'a.json')).toBe(false)
+    await expect(purgeInboxDraft(root, '../a.json')).rejects.toThrow('草稿文件名无效')
+  })
+})
+
+describe('digest queue: documents dropped in for an Agent', () => {
+  it('copies files into the queue and never overwrites an existing one', async () => {
+    const root = await makeTempDir()
+    const src = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    await writeFile(join(src, 'a.md'), 'A 内容', 'utf-8')
+    await writeFile(join(src, 'b.txt'), 'B 内容', 'utf-8')
+    await mkdir(join(src, '文件夹'))
+    await writeFile(join(paths.queueDir, 'b.txt'), '队列里已有的 b', 'utf-8')
+
+    const outcomes = await addQueueFiles(root, [
+      join(src, 'a.md'),
+      join(src, 'b.txt'),
+      join(src, '文件夹'),
+      'relative.md',
+      join(src, 'missing.md')
+    ])
+
+    expect(outcomes).toEqual([
+      { name: 'a.md', status: 'added' },
+      { name: 'b.txt', status: 'skipped', reason: '已存在同名文件，未覆盖' },
+      { name: '文件夹', status: 'skipped', reason: '暂不支持文件夹，请拖入文件' },
+      { name: 'relative.md', status: 'failed', reason: '不是有效的文件路径' },
+      { name: 'missing.md', status: 'failed', reason: '找不到这个文件' }
+    ])
+    expect(await readFile(join(paths.queueDir, 'a.md'), 'utf-8')).toBe('A 内容')
+    expect(await readFile(join(paths.queueDir, 'b.txt'), 'utf-8')).toBe('队列里已有的 b')
+
+    const state = await readInboxState(root)
+    expect(state.queue.map((item) => item.fileName)).toEqual(['a.md', 'b.txt'])
+    expect(state.inbox).toEqual([])
+  })
+
+  it('skips oversized files and rejects malformed requests', async () => {
+    const root = await makeTempDir()
+    const src = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    const big = join(src, 'big.bin')
+    await writeFile(big, Buffer.alloc(5 * 1024 * 1024 + 1))
+
+    expect(await addQueueFiles(root, [big])).toEqual([
+      { name: 'big.bin', status: 'skipped', reason: '文件超过 5 MB，未加入' }
+    ])
+    await expect(addQueueFiles(root, 'not-an-array')).rejects.toThrow('文件列表无效')
+    await expect(
+      addQueueFiles(
+        root,
+        Array.from({ length: 201 }, () => join(src, 'a.md'))
+      )
+    ).rejects.toThrow('一次最多加入 200 个文件')
+    expect(await addQueueFiles(root, [])).toEqual([])
+    expect(await readdir(paths.queueDir)).toEqual([])
+  })
+
+  it('permanently removes a queued document and reports a missing one', async () => {
+    const root = await makeTempDir()
+    const src = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+    await writeFile(join(src, 'a.md'), 'A', 'utf-8')
+    await addQueueFiles(root, [join(src, 'a.md')])
+
+    expect(await purgeQueueFile(root, 'a.md')).toBe(true)
+    expect(await readdir(paths.queueDir)).not.toContain('a.md')
+    expect(await purgeQueueFile(root, 'a.md')).toBe(false)
+    await expect(purgeQueueFile(root, '../a.md')).rejects.toThrow('文件名无效')
+  })
+})
+
+describe('version history: snapshots and one-click rollback', () => {
+  it('stores a snapshot for every new version and restores an older one exactly', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    const edited = await updateEntry(root, 'lib-2', { title: '改过的标题', body: '改过的正文' })
+    expect(edited.entry.version).toBe('v3')
+    expect(edited.entry.history[0]).toMatchObject({ ver: 'v3', note: '编辑：标题、正文' })
+    expect((await readdir(join(paths.historyDir, 'lib-2'))).sort()).toEqual(['v2.json', 'v3.json'])
+
+    const before = await readEntryVersion(root, 'lib-2', 'v2')
+    expect(before).toMatchObject({ id: 'lib-2', title: 'Windows 中文路径与工作目录避坑法则' })
+    expect(before?.body).toContain('【触发场景】')
+    expect(await readEntryVersion(root, 'lib-2', 'v3')).toEqual(edited.entry)
+
+    const rolled = await rollbackEntryVersion(root, 'lib-2', 'v2')
+    expect(rolled).toMatchObject({
+      version: 'v4',
+      title: 'Windows 中文路径与工作目录避坑法则',
+      updated: todayStamp(),
+      hits: 8
+    })
+    expect(rolled.body).toBe(before?.body)
+    expect(rolled.history.map((item) => item.ver)).toEqual(['v4', 'v3', 'v2', 'v1'])
+    expect(rolled.history[0].note).toBe('退回自 v2')
+
+    // The version rolled back from is still restorable.
+    const forward = await rollbackEntryVersion(root, 'lib-2', 'v3')
+    expect(forward).toMatchObject({ version: 'v5', title: '改过的标题', body: '改过的正文' })
+
+    const onDisk = JSON.parse(await readFile(join(paths.entriesDir, 'lib-2.json'), 'utf-8'))
+    expect(onDisk.version).toBe('v5')
+    expect(await readFile(join(paths.markdownDir, 'lib-2.md'), 'utf-8')).toContain('# 改过的标题')
+    expect((await readdir(join(paths.historyDir, 'lib-2'))).sort()).toEqual([
+      'v2.json',
+      'v3.json',
+      'v4.json',
+      'v5.json'
+    ])
+  })
+
+  it('does not create a version for fill-in values, reuse counts or the outdated flag', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+    const paths = resolveVaultPaths(root)
+
+    await updateEntry(root, 'lib-1', { vars: [{ key: '项目名', value: 'X' }] })
+    await recordEntryReuse(root, 'lib-1')
+    await updateEntry(root, 'lib-1', { outdated: true })
+
+    const snapshot = await ensureVaultInitialized(root)
+    const entry = snapshot.entries.find((item) => item.id === 'lib-1')
+    expect(entry?.version).toBe('v3')
+    expect(entry?.history).toHaveLength(3)
+    expect(entry?.hits).toBe(10)
+    expect(entry?.outdated).toBe(true)
+    expect(await readdir(join(paths.historyDir, 'lib-1'))).toEqual(['v3.json'])
+  })
+
+  it('restores a multi-file template version file by file', async () => {
+    const root = await makeTempDir()
+    await ensureVaultInitialized(root)
+
+    const edited = await updateEntry(root, 'lib-1', {
+      fileIndex: 1,
+      fileContent: '@echo off\nrem 改过'
+    })
+    expect(edited.entry.version).toBe('v4')
+
+    const rolled = await rollbackEntryVersion(root, 'lib-1', 'v3')
+    expect(rolled.version).toBe('v5')
+    expect(rolled.files).toHaveLength(3)
+    expect(rolled.files?.[1].content).toContain('chcp 65001')
+    expect(rolled.files?.[1].content).not.toContain('rem 改过')
+    expect(rolled.files?.[0].content).toBe(edited.entry.files?.[0].content)
+  })
+
+  it('rejects unknown versions, missing snapshots and unsafe ids', async () => {
+    const root = await makeTempDir()
+    const before = await ensureVaultInitialized(root)
+    const original = before.entries.find((entry) => entry.id === 'lib-2')
+
+    await expect(readEntryVersion(root, 'lib-2', 'v9')).resolves.toBeNull()
+    await expect(readEntryVersion(root, 'lib-2', '../v2')).rejects.toThrow('版本号无效')
+    await expect(readEntryVersion(root, '../lib-2', 'v2')).rejects.toThrow('条目编号无效')
+    await expect(rollbackEntryVersion(root, 'lib-2', 'v1')).rejects.toThrow(
+      '没有找到 v1 的内容快照，无法退回'
+    )
+    await expect(rollbackEntryVersion(root, 'lib-2', 'v0')).rejects.toThrow('版本号无效')
+    await expect(rollbackEntryVersion(root, 'missing', 'v1')).rejects.toThrow('条目不存在或已被删除')
+    await expect(rollbackEntryVersion(root, 'lib-2', 'v2')).rejects.toThrow(
+      '当前内容已经和这个版本一致，无需退回'
+    )
+
+    const after = await ensureVaultInitialized(root)
+    expect(after.entries.find((entry) => entry.id === 'lib-2')).toEqual(original)
   })
 })

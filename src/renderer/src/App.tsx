@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_TOPIC } from '@core/entryEdit'
 import { extractTopics } from '@core/format'
 import type {
@@ -6,7 +6,11 @@ import type {
   EntryKind,
   EntryPatch,
   GenerateResponse,
+  InboxItem,
+  InboxState,
   NavView,
+  QueueAddOutcome,
+  QueueItem,
   SaveFileResponse,
   TemplateVar,
   VaultEntry,
@@ -15,6 +19,7 @@ import type {
 } from '@core/types'
 import { CommandPalette } from './components/CommandPalette'
 import { BrandMarkIcon } from './components/Icons'
+import { InboxView } from './components/InboxView'
 import { LibraryView } from './components/LibraryView'
 import { NewEntryModal } from './components/NewEntryModal'
 import { PlaceholderView } from './components/PlaceholderView'
@@ -29,6 +34,8 @@ interface ToastState {
 
 const UNDO_TOAST_MS = 5000
 const INFO_TOAST_MS = 2400
+/** Safety net next to the folder watcher: re-read the inbox while the user is looking at it. */
+const INBOX_POLL_MS = 3000
 let toastSeq = 0
 
 function toUserMessage(err: unknown, fallback: string): string {
@@ -38,6 +45,15 @@ function toUserMessage(err: unknown, fallback: string): string {
     .replace(/^Error:\s*/, '')
     .trim()
   return cleaned || fallback
+}
+
+function summarizeQueueAdd(outcomes: QueueAddOutcome[]): string {
+  const count = (status: QueueAddOutcome['status']): number =>
+    outcomes.filter((outcome) => outcome.status === status).length
+  const parts = [count('added') > 0 ? `已加入 ${count('added')} 份资料` : '没有加入新文件']
+  if (count('skipped') > 0) parts.push(`${count('skipped')} 份未加入`)
+  if (count('failed') > 0) parts.push(`${count('failed')} 份失败`)
+  return parts.join(' · ')
 }
 
 export function App() {
@@ -53,6 +69,12 @@ export function App() {
   const [newOpen, setNewOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
   const [toast, setToast] = useState<ToastState | null>(null)
+  const [inboxState, setInboxState] = useState<InboxState>({ inbox: [], queue: [] })
+  /** Files hidden by a pending discard; they are deleted for good once the 5 seconds run out. */
+  const [hiddenInbox, setHiddenInbox] = useState<string[]>([])
+  const [hiddenQueue, setHiddenQueue] = useState<string[]>([])
+  const pendingInboxRef = useRef<Map<string, number>>(new Map())
+  const pendingQueueRef = useRef<Map<string, number>>(new Map())
 
   const showToast = useCallback((message: string, undo?: () => void) => {
     toastSeq += 1
@@ -95,6 +117,66 @@ export function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
+
+  const refreshInbox = useCallback(async () => {
+    try {
+      const next = await window.forgeApi.getInboxState()
+      setInboxState((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+    } catch {
+      // Keep the last known state; the next refresh or the manual button will retry.
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshInbox()
+    return window.forgeApi.onVaultChanged(() => {
+      void refreshInbox()
+    })
+  }, [refreshInbox])
+
+  useEffect(() => {
+    if (view !== 'inbox') return
+    void refreshInbox()
+    const timer = setInterval(() => {
+      void refreshInbox()
+    }, INBOX_POLL_MS)
+    return () => clearInterval(timer)
+  }, [refreshInbox, view])
+
+  useEffect(() => {
+    // Dropping a file anywhere on the window must never navigate the app to that file.
+    const prevent = (event: Event): void => event.preventDefault()
+    window.addEventListener('dragover', prevent)
+    window.addEventListener('drop', prevent)
+    return () => {
+      window.removeEventListener('dragover', prevent)
+      window.removeEventListener('drop', prevent)
+    }
+  }, [])
+
+  useEffect(() => {
+    // Closing the window must not bring back a draft the user already threw away.
+    const flush = (): void => {
+      const inbox = [...pendingInboxRef.current.keys()]
+      const queue = [...pendingQueueRef.current.keys()]
+      if (inbox.length === 0 && queue.length === 0) return
+      window.forgeApi.purgeFilesNow({ inbox, queue })
+    }
+    window.addEventListener('beforeunload', flush)
+    return () => window.removeEventListener('beforeunload', flush)
+  }, [])
+
+  useEffect(() => {
+    // A hidden name that is no longer on disk must not hide a later draft with the same name.
+    setHiddenInbox((prev) => {
+      const next = prev.filter((name) => inboxState.inbox.some((item) => item.fileName === name))
+      return next.length === prev.length ? prev : next
+    })
+    setHiddenQueue((prev) => {
+      const next = prev.filter((name) => inboxState.queue.some((item) => item.fileName === name))
+      return next.length === prev.length ? prev : next
+    })
+  }, [inboxState])
 
   const handleOpenVaultDir = useCallback(
     async (subDir: VaultSubDir = 'root') => {
@@ -292,6 +374,152 @@ export function App() {
     [handleRestore, showToast]
   )
 
+  const visibleInbox = useMemo(
+    () => inboxState.inbox.filter((item) => !hiddenInbox.includes(item.fileName)),
+    [hiddenInbox, inboxState.inbox]
+  )
+  const visibleQueue = useMemo(
+    () => inboxState.queue.filter((item) => !hiddenQueue.includes(item.fileName)),
+    [hiddenQueue, inboxState.queue]
+  )
+
+  /**
+   * Hide a file right away and delete it for good when the 5-second undo runs out. Undo simply
+   * stops the deletion, so nothing has to be restored and a half-finished discard cannot lose data.
+   */
+  const hideForUndo = useCallback(
+    (
+      kind: 'inbox' | 'queue',
+      fileName: string,
+      label: string,
+      expire: () => Promise<void>
+    ): void => {
+      const timers = kind === 'inbox' ? pendingInboxRef.current : pendingQueueRef.current
+      const setHidden = kind === 'inbox' ? setHiddenInbox : setHiddenQueue
+
+      const previous = timers.get(fileName)
+      if (previous !== undefined) window.clearTimeout(previous)
+      const timer = window.setTimeout(() => {
+        timers.delete(fileName)
+        void expire()
+      }, UNDO_TOAST_MS)
+      timers.set(fileName, timer)
+      setHidden((prev) => (prev.includes(fileName) ? prev : [...prev, fileName]))
+
+      showToast(label, () => {
+        const pending = timers.get(fileName)
+        if (pending !== undefined) {
+          window.clearTimeout(pending)
+          timers.delete(fileName)
+        }
+        setHidden((prev) => prev.filter((name) => name !== fileName))
+      })
+    },
+    [showToast]
+  )
+
+  const handleAcceptDraft = useCallback(
+    async (fileName: string): Promise<void> => {
+      try {
+        const res = await window.forgeApi.acceptInboxDraft(fileName)
+        setInboxState(res.state)
+        setSnapshot(res.snapshot)
+        revealEntry(res.entry)
+        showToast(
+          res.removed
+            ? `已收入经验库「${res.entry.title}」`
+            : '已收入经验库；收件箱里的草稿文件暂时删不掉，可稍后丢弃'
+        )
+      } catch (err) {
+        await refreshInbox()
+        showToast(toUserMessage(err, '收入失败，请重试'))
+      }
+    },
+    [refreshInbox, revealEntry, showToast]
+  )
+
+  const handleDiscardDraft = useCallback(
+    (item: InboxItem): void => {
+      const title = item.draft?.title ?? item.fileName
+      hideForUndo('inbox', item.fileName, `已丢弃「${title}」`, async () => {
+        try {
+          const res = await window.forgeApi.purgeInboxDraft(item.fileName)
+          setInboxState(res.state)
+        } catch (err) {
+          setHiddenInbox((prev) => prev.filter((name) => name !== item.fileName))
+          await refreshInbox()
+          showToast(toUserMessage(err, '草稿文件暂时删不掉，请稍后再试'))
+        }
+      })
+    },
+    [hideForUndo, refreshInbox, showToast]
+  )
+
+  const handleAddQueueFiles = useCallback(
+    async (sourcePaths: string[]): Promise<QueueAddOutcome[]> => {
+      try {
+        const res = await window.forgeApi.addQueueFiles(sourcePaths)
+        setInboxState(res.state)
+        showToast(summarizeQueueAdd(res.outcomes))
+        return res.outcomes
+      } catch (err) {
+        showToast(toUserMessage(err, '加入队列失败，请重试'))
+        return []
+      }
+    },
+    [showToast]
+  )
+
+  const handlePickQueueFiles = useCallback(async (): Promise<QueueAddOutcome[]> => {
+    try {
+      const res = await window.forgeApi.pickQueueFiles()
+      if (res.cancelled || !res.outcomes || !res.state) return []
+      setInboxState(res.state)
+      showToast(summarizeQueueAdd(res.outcomes))
+      return res.outcomes
+    } catch (err) {
+      showToast(toUserMessage(err, '加入队列失败，请重试'))
+      return []
+    }
+  }, [showToast])
+
+  const handleRemoveQueueFile = useCallback(
+    (item: QueueItem): void => {
+      hideForUndo('queue', item.fileName, `已移出队列「${item.fileName}」`, async () => {
+        try {
+          const res = await window.forgeApi.purgeQueueFile(item.fileName)
+          setInboxState(res.state)
+        } catch (err) {
+          setHiddenQueue((prev) => prev.filter((name) => name !== item.fileName))
+          await refreshInbox()
+          showToast(toUserMessage(err, '文件暂时删不掉，请稍后再试'))
+        }
+      })
+    },
+    [hideForUndo, refreshInbox, showToast]
+  )
+
+  const handleLoadVersion = useCallback(
+    (entryId: string, ver: string): Promise<{ found: boolean; entry?: VaultEntry }> =>
+      window.forgeApi.getEntryVersion(entryId, ver),
+    []
+  )
+
+  const handleRollback = useCallback(
+    async (entryId: string, ver: string): Promise<boolean> => {
+      try {
+        const { entry, snapshot: next } = await window.forgeApi.rollbackEntry(entryId, ver)
+        setSnapshot(next)
+        showToast(`已退回 ${ver} 的内容（现为 ${entry.version}，原版本仍可找回）`)
+        return true
+      } catch (err) {
+        showToast(toUserMessage(err, '退回失败，请重试'))
+        return false
+      }
+    },
+    [showToast]
+  )
+
   return (
     <div className="desktop-app">
       <header className="win-titlebar">
@@ -323,7 +551,7 @@ export function App() {
           topicFilter={topicFilter}
           onSelectTopic={handleSelectTopic}
           totalEntries={entries.length}
-          inboxCount={snapshot?.inboxCount ?? 0}
+          inboxCount={visibleInbox.length}
           skillCount={snapshot?.skillCount ?? 0}
           appVersion={appVersion}
           onOpenVaultDir={handleOpenVaultDir}
@@ -347,7 +575,7 @@ export function App() {
                 <>
                   <strong>AI 收件箱</strong>
                   <span>/</span>
-                  <span>本机投递区</span>
+                  <span>待你拍板</span>
                 </>
               )}
               {view === 'skills' && (
@@ -426,6 +654,25 @@ export function App() {
                   void handleOpenDirectory(targetPath)
                 }}
                 onOpenVaultDir={() => handleOpenVaultDir('root')}
+                onLoadVersion={handleLoadVersion}
+                onRollback={handleRollback}
+                onNotify={showToast}
+              />
+            ) : view === 'inbox' ? (
+              <InboxView
+                state={{ inbox: visibleInbox, queue: visibleQueue }}
+                paths={snapshot.paths}
+                onAccept={handleAcceptDraft}
+                onDiscard={handleDiscardDraft}
+                onAddQueueFiles={handleAddQueueFiles}
+                onPickQueueFiles={handlePickQueueFiles}
+                onRemoveQueueFile={handleRemoveQueueFile}
+                onOpenDir={(subDir) => {
+                  void handleOpenVaultDir(subDir)
+                }}
+                onRefresh={() => {
+                  void refreshInbox()
+                }}
                 onNotify={showToast}
               />
             ) : (

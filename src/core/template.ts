@@ -1,4 +1,5 @@
 import type { TemplateVar, VaultEntry } from './types'
+import { WINDOWS_RESERVED } from './fileNames'
 
 /** `{{变量名}}` 占位符；变量名本身不允许再含花括号。 */
 const TOKEN_PATTERN = /\{\{([^{}]+)\}\}/g
@@ -9,7 +10,6 @@ const MAX_VAR_VALUE_LEN = 500
 const MAX_FILE_NAME_LEN = 180
 const MAX_SEGMENT_LEN = 100
 const MAX_PATH_SEGMENTS = 8
-const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
 const ILLEGAL_CHARS = /[<>:"|?*\u0000-\u001f]/
 
 export type VarsValidation = { ok: true; vars: TemplateVar[] } | { ok: false; error: string }

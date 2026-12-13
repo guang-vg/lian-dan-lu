@@ -1,22 +1,16 @@
 import type { NavView, VaultPaths, VaultSubDir } from '@core/types'
 
 interface PlaceholderViewProps {
-  view: Exclude<NavView, 'library'>
+  view: Exclude<NavView, 'library' | 'inbox'>
   paths: VaultPaths | null
   onOpenDir: (subDir: VaultSubDir) => void
   onBackToLibrary: () => void
 }
 
 const VIEW_COPY: Record<
-  Exclude<NavView, 'library'>,
+  Exclude<NavView, 'library' | 'inbox'>,
   { title: string; desc: string; subDir: VaultSubDir; buttonLabel: string }
 > = {
-  inbox: {
-    title: 'AI 收件箱已准备就绪',
-    desc: '本机 inbox 与 queue 开放目录已自动创建。后续批次将接入 Agent 草稿审核、一键转正与待消化资料队列。',
-    subDir: 'inbox',
-    buttonLabel: '打开收件箱目录'
-  },
   skills: {
     title: '专属 Skill 目录已准备就绪',
     desc: '本机 skills 标准目录已自动创建。后续批次将上线内置「经验管家」核心 Skill 与同专题一键凝练功能。',

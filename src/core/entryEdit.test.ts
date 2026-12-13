@@ -84,10 +84,41 @@ describe('buildEntryFromDraft', () => {
     expect(summarizeContent('a'.repeat(80))).toBe(`${'a'.repeat(60)}…`)
     expect(summarizeContent('')).toBe('')
   })
+
+  it('builds a multi-file template entry with fill-in variables and a custom v1 note', () => {
+    const now = new Date(2026, 11, 13, 9, 30)
+    const entry = buildEntryFromDraft(
+      {
+        title: '脚本骨架',
+        kind: 'template',
+        topic: 'Windows 发给朋友',
+        summary: '',
+        body: '',
+        privateNote: ''
+      },
+      'lib-y',
+      now,
+      {
+        vars: [{ key: '项目名', value: '报销整理' }],
+        files: [
+          { name: 'main.py', content: 'print("{{项目名}}")' },
+          { name: 'README.md', content: '# {{项目名}}' }
+        ],
+        note: '由 DeepSeek Harness 投递草稿转正'
+      }
+    )
+
+    expect(entry.version).toBe('v1')
+    expect(entry.files).toHaveLength(2)
+    expect(entry.body).toBeUndefined()
+    expect(entry.vars).toEqual([{ key: '项目名', value: '报销整理' }])
+    expect(entry.summary).toBe('print("{{项目名}}")')
+    expect(entry.history[0].note).toBe('由 DeepSeek Harness 投递草稿转正')
+  })
 })
 
 describe('applyEntryPatch', () => {
-  it('marks an entry outdated without touching other fields', () => {
+  it('marks an entry outdated without touching other fields or creating a version', () => {
     const [entry] = createStarterEntries()
     const frozen = JSON.parse(JSON.stringify(entry))
     const result = applyEntryPatch(entry, { outdated: true }, new Date(2026, 11, 13))
@@ -97,10 +128,12 @@ describe('applyEntryPatch', () => {
     expect(result.entry?.outdated).toBe(true)
     expect(result.entry?.updated).toBe('12-13')
     expect(result.entry?.title).toBe(entry.title)
+    expect(result.entry?.version).toBe(entry.version)
+    expect(result.entry?.history).toEqual(entry.history)
     expect(entry).toEqual(frozen)
   })
 
-  it('edits title, topic, private note and body', () => {
+  it('edits title, topic, private note and body as a new version with a change record', () => {
     const entry = createStarterEntries()[1]
     const result = applyEntryPatch(entry, {
       title: '  新标题 ',
@@ -115,8 +148,27 @@ describe('applyEntryPatch', () => {
       topic: '新专题',
       privateNote: '新备注',
       body: '新正文\n第二行',
-      version: 'v2'
+      version: 'v3'
     })
+
+    const history = result.entry?.history ?? []
+    expect(history).toHaveLength(entry.history.length + 1)
+    expect(history[0]).toMatchObject({
+      ver: 'v3',
+      date: todayStamp(),
+      note: '编辑：标题、专题、正文、私密备注'
+    })
+    // The record is a short summary: it names the changed parts and never quotes the private note.
+    expect(history[0].del).toContain('- 标题：Windows 中文路径与工作目录避坑法则')
+    expect(history[0].del).toContain('- 专题：Windows 发给朋友')
+    expect(history[0].del).toContain('- … 另有 2 项')
+    expect(history[0].add).toContain('+ 标题：新标题')
+    expect(history[0].add).toContain('+ 新正文')
+    expect(history[0].add).toContain('+ 私密备注：已修改')
+    expect(history[0].del).not.toContain('新备注')
+    expect(history[0].add).not.toContain('新备注')
+    // Older records stay untouched, newest first.
+    expect(history.slice(1)).toEqual(entry.history)
   })
 
   it('edits a single file of a multi-file template and leaves the others untouched', () => {
@@ -127,6 +179,11 @@ describe('applyEntryPatch', () => {
     expect(result.entry?.files?.[1]).toEqual({ name: '启动.bat', content: '@echo off\nrem 新内容' })
     expect(result.entry?.files?.[0]).toEqual(entry.files?.[0])
     expect(result.entry?.files?.[2]).toEqual(entry.files?.[2])
+    expect(result.entry?.version).toBe('v4')
+    expect(result.entry?.history?.[0]).toMatchObject({ ver: 'v4', note: '编辑：模板文件' })
+    expect(result.entry?.history?.[0].add).toContain('+ [启动.bat] rem 新内容')
+    expect(result.entry?.history?.[0].del).toContain('- [启动.bat] chcp 65001 >nul')
+    expect(result.entry?.history?.[0].del).toContain('- [启动.bat] … 另有 2 行')
   })
 
   it('derives a summary again when the user clears it', () => {
@@ -135,6 +192,8 @@ describe('applyEntryPatch', () => {
 
     expect(result.ok).toBe(true)
     expect(result.entry?.summary).toBe('【触发场景】编写要发给朋友双击运行的 Windows 工具或自动化脚本。')
+    expect(result.entry?.version).toBe('v3')
+    expect(result.entry?.history?.[0].note).toBe('编辑：摘要')
   })
 
   it('rejects invalid patches with a user-facing message', () => {
@@ -165,6 +224,9 @@ describe('applyEntryPatch', () => {
     ])
     expect(result.entry?.files).toEqual(entry.files)
     expect(result.entry?.updated).toBe('12-13')
+    // Fill-in values are usage state: saving them must not create a new version.
+    expect(result.entry?.version).toBe(entry.version)
+    expect(result.entry?.history).toEqual(entry.history)
 
     expect(applyEntryPatch(entry, { vars: 'x' }).error).toBe('填空变量格式无效')
     expect(applyEntryPatch(entry, { vars: [{ key: 'a', value: 1 }] }).error).toBe('填空变量格式无效')

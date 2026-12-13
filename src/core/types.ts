@@ -106,7 +106,70 @@ export interface VaultSnapshot {
   skillCount: number
 }
 
-export type VaultSubDir = 'root' | 'inbox' | 'skills' | 'markdown' | 'trash'
+export type VaultSubDir = 'root' | 'inbox' | 'queue' | 'skills' | 'markdown' | 'trash'
+
+/** Who delivered an inbox draft and where it came from; all fields are optional free text. */
+export interface InboxDraftMeta {
+  agent: string
+  source: string
+  createdAt: string
+}
+
+export type InboxFormat = 'json' | 'markdown' | 'text'
+
+/** One file found in the local inbox folder, already parsed when it is a readable draft. */
+export interface InboxItem {
+  fileName: string
+  format: InboxFormat
+  receivedAt: string
+  size: number
+  ok: boolean
+  reason?: string
+  draft?: EntryDraft
+  vars?: TemplateVar[]
+  files?: TemplateFile[]
+  meta?: InboxDraftMeta
+}
+
+/** One document copied into the local queue folder, waiting to be digested by an Agent. */
+export interface QueueItem {
+  fileName: string
+  size: number
+  addedAt: string
+}
+
+export interface InboxState {
+  inbox: InboxItem[]
+  queue: QueueItem[]
+}
+
+/** What happened to one file that was dropped into the queue. */
+export interface QueueAddOutcome {
+  name: string
+  status: 'added' | 'skipped' | 'failed'
+  reason?: string
+}
+
+export type DiffRowType = 'same' | 'add' | 'del' | 'gap'
+
+export interface DiffRow {
+  type: DiffRowType
+  text: string
+}
+
+export interface DiffSection {
+  label: string
+  rows: DiffRow[]
+  added: number
+  removed: number
+}
+
+/** Difference between the current entry and one of its versions, grouped by changed part. */
+export interface EntryDiff {
+  sections: DiffSection[]
+  added: number
+  removed: number
+}
 
 /** What happened to one template file during generation into a user-chosen directory. */
 export interface GenerateFileOutcome {

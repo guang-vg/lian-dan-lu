@@ -1,18 +1,29 @@
 import { randomBytes } from 'crypto'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
+import { constants } from 'fs'
+import type { Dirent } from 'fs'
+import { copyFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
 import { basename, isAbsolute, join } from 'path'
 import {
   applyEntryPatch,
   buildEntryFromDraft,
   isSafeEntryId,
+  summarizeContent,
+  todayStamp,
   validateEntryDraft
 } from './entryEdit'
 import { entryToMarkdown } from './format'
 import { describeFsError, generateTemplateFiles, writeSingleFile } from './generate'
+import { buildRollbackEntry, isSafeVersionLabel } from './history'
+import { draftFormat, isDraftFileName, parseInboxDraft } from './inbox'
+import { isSafeQueueFileName } from './queue'
 import { createStarterEntries } from './seed'
 import { collectUnfilledVars, renderTemplateText, validateTemplateVars } from './template'
 import type {
   GenerateResult,
+  InboxItem,
+  InboxState,
+  QueueAddOutcome,
+  QueueItem,
   RestoreResult,
   TemplateVar,
   TrashRecord,
@@ -69,6 +80,8 @@ export function getVaultSubDirPath(paths: VaultPaths, subDir: VaultSubDir = 'roo
   switch (subDir) {
     case 'inbox':
       return paths.inboxDir
+    case 'queue':
+      return paths.queueDir
     case 'skills':
       return paths.skillsDir
     case 'markdown':
@@ -245,7 +258,7 @@ async function generateEntryId(paths: VaultPaths): Promise<string> {
 
 async function countInboxItems(inboxDir: string): Promise<number> {
   const names = await readdir(inboxDir)
-  return names.filter((n) => n.endsWith('.json') || n.endsWith('.md')).length
+  return names.filter((name) => isDraftFileName(name)).length
 }
 
 async function countSkills(skillsDir: string): Promise<number> {
@@ -579,4 +592,321 @@ export function generateEntryFiles(
   targetDir: unknown
 ): Promise<{ result: GenerateResult; entry: VaultEntry }> {
   return serialize(() => generateEntryFilesUnlocked(rootDir, id, varsInput, targetDir))
+}
+
+/* ── AI 收件箱：Agent 投递的草稿 ─────────────────────────────────────────── */
+
+const MAX_DRAFT_FILE_BYTES = 1024 * 1024
+
+async function listFolderFiles(dir: string): Promise<Dirent[]> {
+  try {
+    return (await readdir(dir, { withFileTypes: true })).filter((item) => item.isFile())
+  } catch {
+    return []
+  }
+}
+
+async function readInboxItemsUnlocked(paths: VaultPaths): Promise<InboxItem[]> {
+  const items: InboxItem[] = []
+
+  for (const dirent of await listFolderFiles(paths.inboxDir)) {
+    const fileName = dirent.name
+    if (!isDraftFileName(fileName)) continue
+
+    const filePath = join(paths.inboxDir, fileName)
+    let size = 0
+    let receivedAt = ''
+    try {
+      const info = await stat(filePath)
+      size = info.size
+      receivedAt = info.mtime.toISOString()
+    } catch {
+      continue
+    }
+
+    const base = { fileName, format: draftFormat(fileName), receivedAt, size }
+    if (size > MAX_DRAFT_FILE_BYTES) {
+      items.push({ ...base, ok: false, reason: '草稿文件超过 1 MB，无法读取' })
+      continue
+    }
+
+    let raw: string
+    try {
+      raw = await readFile(filePath, 'utf-8')
+    } catch {
+      items.push({ ...base, ok: false, reason: '草稿文件读取失败' })
+      continue
+    }
+
+    const parsed = parseInboxDraft(fileName, raw)
+    if (!parsed.ok) {
+      items.push({ ...base, ok: false, reason: parsed.reason })
+      continue
+    }
+    items.push({
+      ...base,
+      ok: true,
+      draft: parsed.draft,
+      vars: parsed.vars,
+      files: parsed.files,
+      meta: parsed.meta
+    })
+  }
+
+  return items.sort(
+    (a, b) => b.receivedAt.localeCompare(a.receivedAt) || a.fileName.localeCompare(b.fileName)
+  )
+}
+
+/* ── 待消化队列：拖进来、等 Agent 拆解的零散资料 ─────────────────────────── */
+
+const MAX_QUEUE_FILE_BYTES = 5 * 1024 * 1024
+const MAX_QUEUE_ADD_COUNT = 200
+
+async function readQueueItemsUnlocked(paths: VaultPaths): Promise<QueueItem[]> {
+  const items: QueueItem[] = []
+  for (const dirent of await listFolderFiles(paths.queueDir)) {
+    if (!isSafeQueueFileName(dirent.name)) continue
+    try {
+      const info = await stat(join(paths.queueDir, dirent.name))
+      items.push({ fileName: dirent.name, size: info.size, addedAt: info.mtime.toISOString() })
+    } catch {
+      // The file vanished between listing and reading; nothing to show.
+    }
+  }
+  return items.sort((a, b) => a.fileName.localeCompare(b.fileName))
+}
+
+async function readInboxStateUnlocked(rootDir: string): Promise<InboxState> {
+  const paths = resolveVaultPaths(rootDir)
+  const [inbox, queue] = await Promise.all([
+    readInboxItemsUnlocked(paths),
+    readQueueItemsUnlocked(paths)
+  ])
+  return { inbox, queue }
+}
+
+/** List every draft waiting in the inbox and every document waiting in the queue. */
+export function readInboxState(rootDir: string): Promise<InboxState> {
+  return serialize(() => readInboxStateUnlocked(rootDir))
+}
+
+/**
+ * Turn one inbox draft into a real library entry and remove the draft file. The entry is
+ * written first, so a crash can never lose a draft that was already accepted.
+ */
+async function acceptInboxDraftUnlocked(
+  rootDir: string,
+  fileName: unknown
+): Promise<{ entry: VaultEntry; removed: boolean }> {
+  if (!isDraftFileName(fileName)) throw new Error('草稿文件名无效')
+  const paths = resolveVaultPaths(rootDir)
+  const filePath = join(paths.inboxDir, fileName)
+
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf-8')
+  } catch {
+    throw new Error('这条草稿已被处理或已不存在')
+  }
+
+  const parsed = parseInboxDraft(fileName, raw)
+  if (!parsed.ok) throw new Error(`无法收入：${parsed.reason}`)
+
+  await Promise.all([
+    mkdir(paths.entriesDir, { recursive: true }),
+    mkdir(paths.markdownDir, { recursive: true }),
+    mkdir(paths.historyDir, { recursive: true })
+  ])
+
+  const entry = buildEntryFromDraft(parsed.draft, await generateEntryId(paths), new Date(), {
+    vars: parsed.vars,
+    files: parsed.files,
+    note: parsed.meta.agent ? `由 ${parsed.meta.agent} 投递草稿转正` : '由 AI 收件箱草稿转正'
+  })
+  await writeEntryFiles(paths, entry)
+
+  let removed = true
+  try {
+    await unlink(filePath)
+  } catch (err) {
+    // Already gone counts as removed; a locked file stays and is reported to the user.
+    removed = (err as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+  return { entry, removed }
+}
+
+export function acceptInboxDraft(
+  rootDir: string,
+  fileName: unknown
+): Promise<{ entry: VaultEntry; removed: boolean }> {
+  return serialize(() => acceptInboxDraftUnlocked(rootDir, fileName))
+}
+
+async function purgeFileUnlocked(dir: string, fileName: unknown): Promise<boolean> {
+  try {
+    await unlink(join(dir, fileName as string))
+    return true
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw new Error(`文件暂时删不掉：${describeFsError(err)}`)
+  }
+}
+
+/** Permanently delete one inbox draft; `false` means it was already gone. */
+async function purgeInboxDraftUnlocked(rootDir: string, fileName: unknown): Promise<boolean> {
+  if (!isDraftFileName(fileName)) throw new Error('草稿文件名无效')
+  return purgeFileUnlocked(resolveVaultPaths(rootDir).inboxDir, fileName)
+}
+
+export function purgeInboxDraft(rootDir: string, fileName: unknown): Promise<boolean> {
+  return serialize(() => purgeInboxDraftUnlocked(rootDir, fileName))
+}
+
+/** Permanently delete one queued document; `false` means it was already gone. */
+async function purgeQueueFileUnlocked(rootDir: string, fileName: unknown): Promise<boolean> {
+  if (!isSafeQueueFileName(fileName)) throw new Error('文件名无效')
+  return purgeFileUnlocked(resolveVaultPaths(rootDir).queueDir, fileName)
+}
+
+export function purgeQueueFile(rootDir: string, fileName: unknown): Promise<boolean> {
+  return serialize(() => purgeQueueFileUnlocked(rootDir, fileName))
+}
+
+/**
+ * Copy files the user dropped into the queue folder. Existing files are never overwritten;
+ * folders and oversized files are skipped with a reason instead of failing the whole drop.
+ */
+async function addQueueFilesUnlocked(
+  rootDir: string,
+  sourcePaths: unknown
+): Promise<QueueAddOutcome[]> {
+  if (!Array.isArray(sourcePaths)) throw new Error('文件列表无效')
+  if (sourcePaths.length === 0) return []
+  if (sourcePaths.length > MAX_QUEUE_ADD_COUNT) {
+    throw new Error(`一次最多加入 ${MAX_QUEUE_ADD_COUNT} 个文件`)
+  }
+
+  const paths = resolveVaultPaths(rootDir)
+  await mkdir(paths.queueDir, { recursive: true })
+  const outcomes: QueueAddOutcome[] = []
+
+  for (const raw of sourcePaths) {
+    const source = typeof raw === 'string' ? raw : ''
+    const name = basename(source)
+    if (!isAbsolute(source) || !isSafeQueueFileName(name)) {
+      outcomes.push({ name: name || String(raw ?? ''), status: 'failed', reason: '不是有效的文件路径' })
+      continue
+    }
+
+    let info: Awaited<ReturnType<typeof stat>>
+    try {
+      info = await stat(source)
+    } catch {
+      outcomes.push({ name, status: 'failed', reason: '找不到这个文件' })
+      continue
+    }
+    if (info.isDirectory()) {
+      outcomes.push({ name, status: 'skipped', reason: '暂不支持文件夹，请拖入文件' })
+      continue
+    }
+    if (info.size > MAX_QUEUE_FILE_BYTES) {
+      outcomes.push({ name, status: 'skipped', reason: '文件超过 5 MB，未加入' })
+      continue
+    }
+
+    try {
+      await copyFile(source, join(paths.queueDir, name), constants.COPYFILE_EXCL)
+      outcomes.push({ name, status: 'added' })
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      outcomes.push({
+        name,
+        status: code === 'EEXIST' ? 'skipped' : 'failed',
+        reason: code === 'EEXIST' ? '已存在同名文件，未覆盖' : describeFsError(err)
+      })
+    }
+  }
+
+  return outcomes
+}
+
+export function addQueueFiles(rootDir: string, sourcePaths: unknown): Promise<QueueAddOutcome[]> {
+  return serialize(() => addQueueFilesUnlocked(rootDir, sourcePaths))
+}
+
+/* ── 版本演进：读取历史快照与一键退回 ────────────────────────────────────── */
+
+async function readVersionSnapshot(
+  paths: VaultPaths,
+  id: string,
+  ver: string
+): Promise<VaultEntry | null> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(join(paths.historyDir, id, `${ver}.json`), 'utf-8')
+    )
+    return isValidEntry(parsed) && parsed.id === id ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Read the full content snapshot of one past version, or `null` when it was never stored. */
+async function readEntryVersionUnlocked(
+  rootDir: string,
+  id: unknown,
+  ver: unknown
+): Promise<VaultEntry | null> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  if (!isSafeVersionLabel(ver)) throw new Error('版本号无效')
+  return readVersionSnapshot(resolveVaultPaths(rootDir), id, ver)
+}
+
+export function readEntryVersion(
+  rootDir: string,
+  id: unknown,
+  ver: unknown
+): Promise<VaultEntry | null> {
+  return serialize(() => readEntryVersionUnlocked(rootDir, id, ver))
+}
+
+/**
+ * Restore the content of a past version as a new version. Nothing is deleted: the version
+ * that was rolled back from stays in the list and can be restored again.
+ */
+async function rollbackEntryVersionUnlocked(
+  rootDir: string,
+  id: unknown,
+  ver: unknown
+): Promise<VaultEntry> {
+  if (!isSafeEntryId(id)) throw new Error('条目编号无效')
+  if (!isSafeVersionLabel(ver)) throw new Error('版本号无效')
+
+  const paths = resolveVaultPaths(rootDir)
+  const current = await readEntryFromDisk(paths, id)
+  if (!current) throw new Error('条目不存在或已被删除')
+
+  const target = await readVersionSnapshot(paths, id, ver)
+  if (!target) throw new Error(`没有找到 ${ver} 的内容快照，无法退回`)
+
+  const built = buildRollbackEntry(current, target, todayStamp(new Date()))
+  if (!built.ok) throw new Error(built.error)
+
+  const entry = built.entry.summary
+    ? built.entry
+    : {
+        ...built.entry,
+        summary: summarizeContent(built.entry.body ?? built.entry.files?.[0]?.content ?? '')
+      }
+  await writeEntryFiles(paths, entry)
+  return entry
+}
+
+export function rollbackEntryVersion(
+  rootDir: string,
+  id: unknown,
+  ver: unknown
+): Promise<VaultEntry> {
+  return serialize(() => rollbackEntryVersionUnlocked(rootDir, id, ver))
 }

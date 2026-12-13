@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   EntryDraft,
   EntryPatch,
@@ -6,7 +6,10 @@ import type {
   SaveFileRequest,
   VaultSubDir
 } from '../core/types'
-import type { ForgeApi } from './api'
+import type { ForgeApi, PurgeCount, PurgeRequest } from './api'
+
+/** The preload side has no DOM types, so the dropped file type is taken from Electron itself. */
+type DroppedFile = Parameters<typeof webUtils.getPathForFile>[0]
 
 const forgeApi: ForgeApi = {
   getVaultSnapshot: () => ipcRenderer.invoke('vault:snapshot'),
@@ -19,7 +22,34 @@ const forgeApi: ForgeApi = {
   generateTemplate: (request: GenerateRequest) => ipcRenderer.invoke('template:generate', request),
   saveTemplateFile: (request: SaveFileRequest) => ipcRenderer.invoke('template:saveFile', request),
   recordTemplateReuse: (entryId: string) => ipcRenderer.invoke('template:recordReuse', entryId),
-  openDirectory: (targetPath: string) => ipcRenderer.invoke('app:openDirectory', targetPath)
+  openDirectory: (targetPath: string) => ipcRenderer.invoke('app:openDirectory', targetPath),
+  getInboxState: () => ipcRenderer.invoke('inbox:state'),
+  acceptInboxDraft: (fileName: string) => ipcRenderer.invoke('inbox:accept', fileName),
+  purgeInboxDraft: (fileName: string) => ipcRenderer.invoke('inbox:purge', fileName),
+  addQueueFiles: (sourcePaths: string[]) => ipcRenderer.invoke('queue:add', sourcePaths),
+  pickQueueFiles: () => ipcRenderer.invoke('queue:pick'),
+  purgeQueueFile: (fileName: string) => ipcRenderer.invoke('queue:purge', fileName),
+  getEntryVersion: (entryId: string, ver: string) =>
+    ipcRenderer.invoke('vault:readVersion', entryId, ver),
+  rollbackEntry: (entryId: string, ver: string) =>
+    ipcRenderer.invoke('vault:rollback', entryId, ver),
+  getDroppedPaths: (files: DroppedFile[]) =>
+    files
+      .map((file) => {
+        try {
+          return webUtils.getPathForFile(file)
+        } catch {
+          return ''
+        }
+      })
+      .filter((path) => path.length > 0),
+  onVaultChanged: (listener: () => void) => {
+    const handler = (): void => listener()
+    ipcRenderer.on('vault:changed', handler)
+    return () => ipcRenderer.removeListener('vault:changed', handler)
+  },
+  purgeFilesNow: (request: PurgeRequest): PurgeCount =>
+    ipcRenderer.sendSync('vault:purgeSync', request) as PurgeCount
 }
 
 if (process.contextIsolated) {

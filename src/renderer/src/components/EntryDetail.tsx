@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { getKindInfo, parseTemplateSegments } from '@core/format'
+import { buildEntryDiff } from '@core/history'
 import { isVarFilled, renderTemplateText } from '@core/template'
 import type {
+  EntryDiff,
   EntryPatch,
+  EntryVersionDiff,
   GenerateResponse,
   GenerateResult,
   SaveFileResponse,
@@ -28,11 +31,135 @@ interface EntryDetailProps {
     vars: TemplateVar[]
   ) => Promise<SaveFileResponse>
   onOpenDirectory: (targetPath: string) => void
+  onLoadVersion: (entryId: string, ver: string) => Promise<{ found: boolean; entry?: VaultEntry }>
+  onRollback: (entryId: string, ver: string) => Promise<boolean>
 }
 
 type OutputState =
   | { kind: 'generate'; result: GenerateResult }
   | { kind: 'save'; dir: string; path: string; fileName: string; unfilled: string[] }
+
+type CompareState =
+  | { ver: string; status: 'loading' }
+  | { ver: string; status: 'ready'; diff: EntryDiff }
+  | { ver: string; status: 'missing' }
+  | { ver: string; status: 'error'; message: string }
+
+function userMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback
+  const cleaned = err.message
+    .replace(/^Error invoking remote method '[^']*':\s*/, '')
+    .replace(/^Error:\s*/, '')
+    .trim()
+  return cleaned || fallback
+}
+
+interface VersionCompareProps {
+  compare: CompareState
+  isCurrent: boolean
+  currentVersion: string
+  record?: EntryVersionDiff
+  rolling: string | null
+  onRollback: (ver: string) => void
+  onClose: () => void
+}
+
+/** What one clicked version looks like next to the current content, plus the one-click rollback. */
+function VersionCompare({
+  compare,
+  isCurrent,
+  currentVersion,
+  record,
+  rolling,
+  onRollback,
+  onClose
+}: VersionCompareProps) {
+  const canRollback =
+    !isCurrent && compare.status === 'ready' && compare.diff.sections.length > 0
+  const subtitle = isCurrent
+    ? ' · 当前版本'
+    : compare.status === 'missing'
+      ? ' · 改动摘要'
+      : ` · 与当前 ${currentVersion} 的差异`
+
+  return (
+    <div className="evo-compare view-fade" key={compare.ver}>
+      <div className="evo-compare-head">
+        <span className="evo-compare-title">
+          <span className="mono">{compare.ver}</span>
+          <span>{subtitle}</span>
+        </span>
+        <div className="evo-compare-actions">
+          {canRollback && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={rolling !== null}
+              onClick={() => onRollback(compare.ver)}
+            >
+              {rolling === compare.ver ? '退回中…' : `退回 ${compare.ver}`}
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+            收起
+          </button>
+        </div>
+      </div>
+
+      {compare.status === 'loading' && (
+        <div className="evo-compare-note">正在读取这个版本的内容…</div>
+      )}
+      {compare.status === 'error' && (
+        <div className="evo-compare-note error">{compare.message}</div>
+      )}
+      {compare.status === 'missing' && (
+        <>
+          {record && (record.del || record.add) && (
+            <div className="evo-diff-box">
+              <span className="diff-del">{record.del}</span>
+              <span className="diff-add">{record.add}</span>
+            </div>
+          )}
+          <div className="evo-compare-note">
+            这个版本只留有改动摘要，没有完整内容快照，所以无法退回。
+          </div>
+        </>
+      )}
+      {compare.status === 'ready' &&
+        (isCurrent ? (
+          <div className="evo-compare-note">这就是当前正在用的版本，没有可退回的差异。</div>
+        ) : compare.diff.sections.length === 0 ? (
+          <div className="evo-compare-note">与当前版本内容完全一致，无需退回。</div>
+        ) : (
+          <>
+            <div className="evo-compare-note">
+              退回 {compare.ver} 会把当前内容改成下面这样（− 删除，+ 恢复）：
+            </div>
+            <div className="diff-view">
+              {compare.diff.sections.map((section) => (
+                <div className="diff-section" key={section.label}>
+                  <div className="diff-section-label">
+                    <span>{section.label}</span>
+                    <span className="num">
+                      −{section.removed} +{section.added}
+                    </span>
+                  </div>
+                  {section.rows.map((row, idx) => (
+                    <div className={`diff-row ${row.type}`} key={idx}>
+                      <span className="diff-mark">
+                        {row.type === 'del' ? '−' : row.type === 'add' ? '+' : row.type === 'gap' ? '⋯' : ''}
+                      </span>
+                      <span className="diff-text">{row.text}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </>
+        ))}
+    </div>
+  )
+}
 
 function summarizeGenerate(result: GenerateResult): string {
   const parts: string[] = []
@@ -61,7 +188,9 @@ export function EntryDetail({
   onRecordReuse,
   onGenerate,
   onSaveFile,
-  onOpenDirectory
+  onOpenDirectory,
+  onLoadVersion,
+  onRollback
 }: EntryDetailProps) {
   const [fileIdx, setFileIdx] = useState(0)
   const [diffIdx, setDiffIdx] = useState(0)
@@ -74,6 +203,9 @@ export function EntryDetail({
   const [flashTick, setFlashTick] = useState(0)
   const [busy, setBusy] = useState<'generate' | 'save' | null>(null)
   const [output, setOutput] = useState<OutputState | null>(null)
+  const [compare, setCompare] = useState<CompareState | null>(null)
+  const [rolling, setRolling] = useState<string | null>(null)
+  const compareSeq = useRef(0)
 
   // Switching entries resets the whole detail view. Values typed into the fill-in fields are kept
   // while the same entry is re-read from disk, so a background save can never overwrite typing.
@@ -89,6 +221,14 @@ export function EntryDetail({
     setBusy(null)
     setOutput(null)
   }, [entry?.id])
+
+  // A new version (an edit, a rollback or another entry) closes an open version comparison.
+  useEffect(() => {
+    compareSeq.current += 1
+    setDiffIdx(0)
+    setCompare(null)
+    setRolling(null)
+  }, [entry?.id, entry?.version])
 
   if (!entry) {
     return (
@@ -216,6 +356,47 @@ export function EntryDetail({
       onNotify(summarizeGenerate(res.result))
     } finally {
       setBusy(null)
+    }
+  }
+
+  /** Click a version to see what it looks like next to the current content; click again to close. */
+  const openCompare = async (idx: number): Promise<void> => {
+    const record = history[idx]
+    if (!record) return
+    setDiffIdx(idx)
+    if (compare?.ver === record.ver) {
+      compareSeq.current += 1
+      setCompare(null)
+      return
+    }
+
+    const seq = ++compareSeq.current
+    setCompare({ ver: record.ver, status: 'loading' })
+    try {
+      const res = await onLoadVersion(entry.id, record.ver)
+      if (seq !== compareSeq.current) return
+      setCompare(
+        res.found && res.entry
+          ? { ver: record.ver, status: 'ready', diff: buildEntryDiff(entry, res.entry) }
+          : { ver: record.ver, status: 'missing' }
+      )
+    } catch (err) {
+      if (seq !== compareSeq.current) return
+      setCompare({
+        ver: record.ver,
+        status: 'error',
+        message: userMessage(err, '读取这个版本失败')
+      })
+    }
+  }
+
+  const handleRollback = async (ver: string): Promise<void> => {
+    if (rolling) return
+    setRolling(ver)
+    try {
+      await onRollback(entry.id, ver)
+    } finally {
+      setRolling(null)
     }
   }
 
@@ -430,15 +611,15 @@ export function EntryDetail({
         {history.length > 0 && (
           <div className="evo-section">
             <div className="evo-head">
-              <span className="evo-title">版本演进记录（点击任意版本查看改动对比）</span>
+              <span className="evo-title">版本演进记录（点击任意版本对比改动，可一键退回）</span>
             </div>
             <div className="evo-rows">
               {history.map((item, idx) => (
                 <button
-                  key={item.ver}
+                  key={`${item.ver}-${idx}`}
                   type="button"
                   className={`evo-row ${idx === diffIdx ? 'active' : ''}`}
-                  onClick={() => setDiffIdx(idx)}
+                  onClick={() => void openCompare(idx)}
                 >
                   <span className="mono" style={{ fontWeight: 600 }}>
                     {item.ver}
@@ -448,16 +629,38 @@ export function EntryDetail({
                   </span>
                   <span style={{ color: 'var(--ink-2)' }}>{item.note}</span>
                   <span style={{ fontSize: 11, color: 'var(--ink-3)' }}>
-                    {idx === diffIdx ? '查看中' : '对比'}
+                    {item.ver === entry.version
+                      ? '当前版本'
+                      : compare?.ver === item.ver
+                        ? '收起'
+                        : '对比'}
                   </span>
                 </button>
               ))}
             </div>
-            {activeDiff && activeDiff.add && (
-              <div className="evo-diff-box">
-                <span className="diff-del">{activeDiff.del}</span>
-                <span className="diff-add">{activeDiff.add}</span>
-              </div>
+            {compare ? (
+              <VersionCompare
+                compare={compare}
+                isCurrent={compare.ver === entry.version}
+                currentVersion={entry.version}
+                record={history.find((item) => item.ver === compare.ver)}
+                rolling={rolling}
+                onRollback={(ver) => {
+                  void handleRollback(ver)
+                }}
+                onClose={() => {
+                  compareSeq.current += 1
+                  setCompare(null)
+                }}
+              />
+            ) : (
+              activeDiff &&
+              activeDiff.add && (
+                <div className="evo-diff-box">
+                  <span className="diff-del">{activeDiff.del}</span>
+                  <span className="diff-add">{activeDiff.add}</span>
+                </div>
+              )
             )}
           </div>
         )}
