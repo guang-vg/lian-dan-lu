@@ -8,15 +8,16 @@ directories:
   output: release
   buildResources: resources
 
-# 只打包构建产物；源码、测试和开发依赖都不进安装包
+# 只打包构建产物和窗口图标；源码、测试和开发依赖都不进安装包
 files:
   - out/**/*
   - package.json
+  - resources/icon.png
 
 asar: true
 
 win:
-  icon: resources/icon.png
+  icon: resources/icon.ico
   target:
     - target: nsis
       arch:
