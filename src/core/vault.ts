@@ -7,12 +7,14 @@ import {
   AGENT_DEFINITIONS,
   buildGuide,
   classifySkillOutcomes,
+  collectSkillSources,
   defaultAgentDir,
   exportSkillPackage,
   inspectSync,
   isAgentId,
   syncSkillsToDir
 } from './agents'
+import type { SourceSkill } from './agents'
 import {
   applyEntryPatch,
   buildEntryFromDraft,
@@ -25,6 +27,22 @@ import { entryToMarkdown } from './format'
 import { describeFsError, generateTemplateFiles, writeSingleFile } from './generate'
 import { buildRollbackEntry, isSafeVersionLabel } from './history'
 import { draftFormat, isDraftFileName, parseInboxDraft } from './inbox'
+import {
+  MAX_PACK_BYTES,
+  MAX_PACK_ENTRIES,
+  MAX_PACK_SKILLS,
+  MAX_SENDER_LEN,
+  MAX_SKILL_FILE_CHARS,
+  buildImportedEntry,
+  buildPackDocument,
+  nextFreeSlug,
+  parsePackDocument,
+  sameEntryContent,
+  sameSkillFiles,
+  serializePack,
+  withSkillName
+} from './pack'
+import type { PackParseResult } from './pack'
 import { isSafeQueueFileName } from './queue'
 import { createStarterEntries } from './seed'
 import {
@@ -46,6 +64,16 @@ import type {
   GenerateResult,
   InboxItem,
   InboxState,
+  PackConflictPolicy,
+  PackEntry,
+  PackEntryPreview,
+  PackExportResult,
+  PackImportOutcome,
+  PackImportResult,
+  PackItemStatus,
+  PackPreview,
+  PackSkill,
+  PackSkillPreview,
   QueueAddOutcome,
   QueueItem,
   RestoreResult,
@@ -85,7 +113,8 @@ const DEFAULT_META = (now: string): VaultMeta => ({
   settings: {
     backupReminderInterval: 10,
     mirrorPrefix: '',
-    agentDirs: {}
+    agentDirs: {},
+    packSender: ''
   }
 })
 
@@ -169,7 +198,11 @@ async function readMetaSafely(metaFile: string): Promise<VaultMeta | null> {
           typeof parsed.settings?.mirrorPrefix === 'string'
             ? parsed.settings.mirrorPrefix
             : base.settings.mirrorPrefix,
-        agentDirs: readAgentDirs(parsed.settings?.agentDirs)
+        agentDirs: readAgentDirs(parsed.settings?.agentDirs),
+        packSender:
+          typeof parsed.settings?.packSender === 'string'
+            ? parsed.settings.packSender.slice(0, MAX_SENDER_LEN)
+            : base.settings.packSender
       }
     }
   } catch {
@@ -189,12 +222,23 @@ function isValidEntry(candidate: unknown): candidate is VaultEntry {
   )
 }
 
-async function writeEntryFiles(paths: VaultPaths, entry: VaultEntry): Promise<void> {
+/**
+ * Write the JSON, the readable Markdown mirror and the first version snapshot of an entry.
+ * With `exclusive`, the JSON file is created only when it does not exist yet, so an import can
+ * never replace an entry that is already in the library.
+ */
+async function writeEntryFiles(
+  paths: VaultPaths,
+  entry: VaultEntry,
+  exclusive = false
+): Promise<void> {
   const jsonPath = join(paths.entriesDir, `${entry.id}.json`)
   const mdPath = join(paths.markdownDir, `${entry.id}.md`)
   const histEntryDir = join(paths.historyDir, entry.id)
 
-  await writeJsonUtf8(jsonPath, entry)
+  const json = `${JSON.stringify(entry, null, 2)}\n`
+  if (exclusive) await writeFile(jsonPath, json, { encoding: 'utf-8', flag: 'wx' })
+  else await writeFile(jsonPath, json, 'utf-8')
   await writeFile(mdPath, entryToMarkdown(entry), 'utf-8')
   await mkdir(histEntryDir, { recursive: true })
   const snapshotPath = join(histEntryDir, `${entry.version || 'v1'}.json`)
@@ -1371,4 +1415,521 @@ export function exportAgentSkills(
   env: AgentEnv
 ): Promise<{ result: SyncResult; state: AgentsState }> {
   return serialize(() => exportAgentSkillsUnlocked(rootDir, id, parentDir, env))
+}
+
+/* ── 朋友「能力包」：打包、预览与防冲撞拆包 ──────────────────────────────── */
+
+type ReadablePack = Extract<PackParseResult, { ok: true }>
+
+/** Read and validate a pack file the user dropped or picked; the content is never trusted. */
+async function readPackUnlocked(
+  filePath: unknown
+): Promise<{ fileName: string; filePath: string; pack: ReadablePack }> {
+  if (typeof filePath !== 'string' || !isAbsolute(filePath)) {
+    throw new Error('请选择有效的能力包文件')
+  }
+
+  let info: Awaited<ReturnType<typeof stat>>
+  try {
+    info = await stat(filePath)
+  } catch {
+    throw new Error('找不到这个能力包文件')
+  }
+  if (!info.isFile()) throw new Error('这不是一个文件')
+  if (info.size > MAX_PACK_BYTES) throw new Error('能力包超过 20 MB，无法读取')
+
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf-8')
+  } catch {
+    throw new Error('能力包文件读取失败')
+  }
+
+  const parsed = parsePackDocument(raw)
+  if (!parsed.ok) throw new Error(parsed.reason)
+  return { fileName: basename(filePath), filePath, pack: parsed }
+}
+
+async function loadSkillSources(skillsDir: string): Promise<Map<string, SourceSkill>> {
+  const sources = await collectSkillSources(skillsDir)
+  return new Map(sources.map((source) => [source.slug, source]))
+}
+
+interface SkillTexts {
+  /** Path inside the skill folder → text. */
+  files: Map<string, string>
+  /** Files left out of a pack, each with its reason. */
+  skipped: string[]
+}
+
+/** Read every text file of one skill folder; anything that is not plain text is left out. */
+async function readSkillTexts(source: SourceSkill): Promise<SkillTexts> {
+  const files = new Map<string, string>()
+  const skipped = source.skipped.map((item) => `${item.rel}（${item.reason}）`)
+
+  for (const file of source.files) {
+    let buffer: Buffer
+    try {
+      buffer = await readFile(file.path)
+    } catch {
+      skipped.push(`${file.rel}（读取失败）`)
+      continue
+    }
+    const text = buffer.includes(0)
+      ? null
+      : buffer.toString('utf-8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+    if (text === null) {
+      skipped.push(`${file.rel}（不是文本文件）`)
+      continue
+    }
+    if (text.length > MAX_SKILL_FILE_CHARS) {
+      skipped.push(`${file.rel}（超过 1 MB）`)
+      continue
+    }
+    files.set(file.rel, text)
+  }
+
+  return { files, skipped }
+}
+
+function readIdList(
+  value: unknown,
+  isSafe: (item: unknown) => item is string,
+  max: number,
+  what: string
+): string[] {
+  if (!Array.isArray(value)) throw new Error(`请选择要打包的${what}`)
+  const ids: string[] = []
+  for (const item of value) {
+    if (!isSafe(item)) throw new Error(`${what}编号无效`)
+    if (!ids.includes(item)) ids.push(item)
+  }
+  if (ids.length > max) throw new Error(`一次最多打包 ${max} 个${what}`)
+  return ids
+}
+
+async function rememberPackSender(paths: VaultPaths, sender: string): Promise<void> {
+  const meta = await readMetaOrDefault(paths)
+  if (meta.settings.packSender === sender) return
+  meta.settings.packSender = sender
+  meta.updatedAt = new Date().toISOString()
+  await writeJsonUtf8(paths.metaFile, meta)
+}
+
+export interface PackExportOptions {
+  entryIds: unknown
+  skillSlugs: unknown
+  sender: unknown
+  message: unknown
+  targetPath: unknown
+}
+
+/**
+ * Write the selected experiences and skills into one `.forgepack` file. Private notes never
+ * leave the machine; everything else the user picked travels as it is.
+ */
+async function exportPackUnlocked(
+  rootDir: string,
+  options: PackExportOptions
+): Promise<PackExportResult> {
+  const { targetPath } = options
+  if (typeof targetPath !== 'string' || !isAbsolute(targetPath)) {
+    throw new Error('请选择有效的保存位置')
+  }
+  const entryIds = readIdList(options.entryIds, isSafeEntryId, MAX_PACK_ENTRIES, '经验')
+  const skillSlugs = readIdList(options.skillSlugs, isSafeSkillSlug, MAX_PACK_SKILLS, 'Skill')
+  if (entryIds.length === 0 && skillSlugs.length === 0) {
+    throw new Error('请先勾选要分享的经验或 Skill')
+  }
+
+  const paths = resolveVaultPaths(rootDir)
+  const warnings: string[] = []
+
+  const byId = new Map(
+    (await readEntriesFromDisk(paths.entriesDir)).map((entry) => [entry.id, entry])
+  )
+  const entries: VaultEntry[] = []
+  let missing = 0
+  for (const id of entryIds) {
+    const entry = byId.get(id)
+    if (entry) entries.push(entry)
+    else missing += 1
+  }
+  if (missing > 0) warnings.push(`${missing} 条经验已不在经验库里，没有打包`)
+
+  const sources = await loadSkillSources(paths.skillsDir)
+  const skills: PackSkill[] = []
+  for (const slug of skillSlugs) {
+    if (slug === CORE_SKILL_SLUG) {
+      warnings.push('内置「经验管家」每台电脑自带，没有打包')
+      continue
+    }
+    const source = sources.get(slug)
+    if (!source) {
+      warnings.push(`Skill「${slug}」已不存在，没有打包`)
+      continue
+    }
+    const texts = await readSkillTexts(source)
+    for (const item of texts.skipped) warnings.push(`Skill「${slug}」里的 ${item} 没有打包`)
+    if (!texts.files.has('SKILL.md')) {
+      warnings.push(`Skill「${slug}」的 SKILL.md 读不了，没有打包`)
+      continue
+    }
+    skills.push({ slug, files: Array.from(texts.files, ([path, text]) => ({ path, text })) })
+  }
+  if (entries.length === 0 && skills.length === 0) throw new Error('没有可打包的内容')
+
+  const { doc, strippedNotes } = buildPackDocument({
+    sender: options.sender,
+    message: options.message,
+    entries,
+    skills
+  })
+  const text = serializePack(doc)
+  if (Buffer.byteLength(text, 'utf-8') > MAX_PACK_BYTES) {
+    throw new Error('能力包超过 20 MB，请少选一些内容再打包')
+  }
+
+  // A hand-written skill can mention this machine's vault path; a friend's Agent would look in vain.
+  const rootLower = paths.root.toLowerCase()
+  for (const skill of skills) {
+    if (skill.files.some((file) => file.text.toLowerCase().includes(rootLower))) {
+      warnings.push(
+        `Skill「${skill.slug}」里写了这台电脑的经验库路径，朋友电脑上会找不到；建议在「专属 Skill」页重新凝练后再打包`
+      )
+    }
+  }
+
+  try {
+    await mkdir(dirname(targetPath), { recursive: true })
+    await writeFile(targetPath, text, 'utf-8')
+  } catch (err) {
+    throw new Error(`保存失败：${describeFsError(err)}`)
+  }
+
+  if (doc.sender) await rememberPackSender(paths, doc.sender)
+
+  return {
+    path: targetPath,
+    dir: dirname(targetPath),
+    fileName: basename(targetPath),
+    entries: entries.length,
+    skills: skills.length,
+    strippedNotes,
+    warnings
+  }
+}
+
+export function exportPack(
+  rootDir: string,
+  options: PackExportOptions
+): Promise<PackExportResult> {
+  return serialize(() => exportPackUnlocked(rootDir, options))
+}
+
+interface PackVerdict {
+  status: Exclude<PackItemStatus, 'invalid'>
+  reason?: string
+}
+
+/**
+ * `same`: an identical copy is already here (under the same id or another one);
+ * `conflict`: something with the same id or the same topic + title is here with other content.
+ */
+function classifyPackEntry(entry: PackEntry, locals: VaultEntry[]): PackVerdict {
+  if (locals.some((local) => sameEntryContent(entry, local))) {
+    return { status: 'same', reason: '本地已有相同内容' }
+  }
+  if (locals.some((local) => local.id === entry.id)) {
+    return { status: 'conflict', reason: '本地已有同编号的另一条经验' }
+  }
+  if (locals.some((local) => local.topic === entry.topic && local.title === entry.title)) {
+    return { status: 'conflict', reason: '本地已有同专题的同名经验' }
+  }
+  return { status: 'new' }
+}
+
+async function classifyPackSkill(
+  skill: PackSkill,
+  skillsDir: string,
+  sources: Map<string, SourceSkill>
+): Promise<PackVerdict> {
+  const source = sources.get(skill.slug)
+  if (!source) {
+    if (await isDirectory(join(skillsDir, skill.slug))) {
+      return { status: 'conflict', reason: '本地已有同名文件夹（不是技能），不会往里写' }
+    }
+    return { status: 'new' }
+  }
+  const texts = await readSkillTexts(source)
+  if (sameSkillFiles(skill.files, texts.files)) {
+    return { status: 'same', reason: '本地已有相同的 Skill' }
+  }
+  return { status: 'conflict', reason: '本地已有同名的其他 Skill' }
+}
+
+function countStatus<T extends { status: PackItemStatus }>(
+  items: T[],
+  status: PackItemStatus
+): number {
+  return items.filter((item) => item.status === status).length
+}
+
+/** Look at a pack without changing anything: what is new, what is already here, what collides. */
+async function previewPackUnlocked(rootDir: string, filePath: unknown): Promise<PackPreview> {
+  const { fileName, filePath: safePath, pack } = await readPackUnlocked(filePath)
+  const paths = resolveVaultPaths(rootDir)
+  const locals = await readEntriesFromDisk(paths.entriesDir)
+  const sources = await loadSkillSources(paths.skillsDir)
+
+  const entries: PackEntryPreview[] = []
+  for (const item of pack.entries) {
+    if (!item.ok) {
+      entries.push({
+        id: '',
+        title: item.label,
+        topic: '',
+        kind: 'pitfall',
+        version: '',
+        updated: '',
+        status: 'invalid',
+        reason: item.reason,
+        hadPrivateNote: false
+      })
+      continue
+    }
+    const verdict = classifyPackEntry(item.entry, locals)
+    entries.push({
+      id: item.entry.id,
+      title: item.entry.title,
+      topic: item.entry.topic,
+      kind: item.entry.kind,
+      version: item.entry.version,
+      updated: item.entry.updated,
+      status: verdict.status,
+      reason: verdict.reason,
+      hadPrivateNote: item.hadPrivateNote
+    })
+  }
+
+  const skills: PackSkillPreview[] = []
+  for (const item of pack.skills) {
+    if (!item.ok) {
+      skills.push({
+        slug: '',
+        name: item.label,
+        topic: '',
+        files: 0,
+        status: 'invalid',
+        reason: item.reason
+      })
+      continue
+    }
+    const verdict = await classifyPackSkill(item.skill, paths.skillsDir, sources)
+    skills.push({
+      slug: item.skill.slug,
+      name: item.name,
+      topic: item.topic,
+      files: item.skill.files.length,
+      status: verdict.status,
+      reason: verdict.reason
+    })
+  }
+
+  return {
+    filePath: safePath,
+    fileName,
+    sender: pack.sender,
+    message: pack.message,
+    createdAt: pack.createdAt,
+    entries,
+    skills,
+    newEntries: countStatus(entries, 'new'),
+    sameEntries: countStatus(entries, 'same'),
+    conflictEntries: countStatus(entries, 'conflict'),
+    invalidEntries: countStatus(entries, 'invalid'),
+    newSkills: countStatus(skills, 'new'),
+    sameSkills: countStatus(skills, 'same'),
+    conflictSkills: countStatus(skills, 'conflict'),
+    invalidSkills: countStatus(skills, 'invalid'),
+    strippedNotes: pack.strippedNotes
+  }
+}
+
+export function previewPack(rootDir: string, filePath: unknown): Promise<PackPreview> {
+  return serialize(() => previewPackUnlocked(rootDir, filePath))
+}
+
+async function isEntryIdTaken(paths: VaultPaths, id: string): Promise<boolean> {
+  return (
+    (await fileExists(join(paths.entriesDir, `${id}.json`))) ||
+    (await fileExists(join(paths.trashDir, `${id}.json`)))
+  )
+}
+
+function describeWriteError(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  if (code === 'EEXIST') return '本地已有同编号的经验，未覆盖'
+  return describeFsError(err)
+}
+
+/**
+ * Merge a pack into the vault. Nothing that is already here is ever replaced or removed: a
+ * colliding item is either left out (`skip`) or stored next to the local one under a new id or
+ * folder name (`keep-both`).
+ */
+async function importPackUnlocked(
+  rootDir: string,
+  filePath: unknown,
+  policyInput: unknown
+): Promise<PackImportResult> {
+  if (policyInput !== 'keep-both' && policyInput !== 'skip') {
+    throw new Error('请选择重名时的处理方式')
+  }
+  const policy: PackConflictPolicy = policyInput
+  const { fileName, pack } = await readPackUnlocked(filePath)
+  const paths = resolveVaultPaths(rootDir)
+
+  await Promise.all([
+    mkdir(paths.entriesDir, { recursive: true }),
+    mkdir(paths.markdownDir, { recursive: true }),
+    mkdir(paths.historyDir, { recursive: true }),
+    mkdir(paths.skillsDir, { recursive: true })
+  ])
+
+  const outcomes: PackImportOutcome[] = []
+  const locals = await readEntriesFromDisk(paths.entriesDir)
+
+  for (const item of pack.entries) {
+    if (!item.ok) {
+      outcomes.push({
+        kind: 'entry',
+        name: item.label,
+        status: 'skipped',
+        reason: `无法识别：${item.reason}`
+      })
+      continue
+    }
+    const entry = item.entry
+    const verdict = classifyPackEntry(entry, locals)
+    if (verdict.status === 'same') {
+      outcomes.push({ kind: 'entry', name: entry.title, status: 'skipped', reason: '本地已有相同内容' })
+      continue
+    }
+    if (verdict.status === 'conflict' && policy === 'skip') {
+      outcomes.push({
+        kind: 'entry',
+        name: entry.title,
+        status: 'skipped',
+        reason: `${verdict.reason}，按「跳过」未导入`
+      })
+      continue
+    }
+
+    let id = entry.id
+    let renamed = false
+    if (await isEntryIdTaken(paths, id)) {
+      id = await generateEntryId(paths)
+      renamed = true
+    }
+    const built = buildImportedEntry(entry, id, pack.sender)
+    try {
+      await writeEntryFiles(paths, built, true)
+      locals.push(built)
+      outcomes.push({
+        kind: 'entry',
+        name: entry.title,
+        status: 'imported',
+        reason:
+          verdict.status === 'conflict'
+            ? '与本地重名，已另存为新的一条（本地那条没动）'
+            : renamed
+              ? '原编号已被占用，已换一个编号存入'
+              : undefined
+      })
+    } catch (err) {
+      outcomes.push({
+        kind: 'entry',
+        name: entry.title,
+        status: 'failed',
+        reason: describeWriteError(err)
+      })
+    }
+  }
+
+  const sources = await loadSkillSources(paths.skillsDir)
+  const takenSlugs = new Set(await readdir(paths.skillsDir))
+
+  for (const item of pack.skills) {
+    if (!item.ok) {
+      outcomes.push({
+        kind: 'skill',
+        name: item.label,
+        status: 'skipped',
+        reason: `无法识别：${item.reason}`
+      })
+      continue
+    }
+    const skill = item.skill
+    const verdict = await classifyPackSkill(skill, paths.skillsDir, sources)
+    if (verdict.status === 'same') {
+      outcomes.push({ kind: 'skill', name: item.name, status: 'skipped', reason: '本地已有相同的 Skill' })
+      continue
+    }
+    if (verdict.status === 'conflict' && policy === 'skip') {
+      outcomes.push({
+        kind: 'skill',
+        name: item.name,
+        status: 'skipped',
+        reason: `${verdict.reason}，按「跳过」未导入`
+      })
+      continue
+    }
+
+    const slug = nextFreeSlug(skill.slug, takenSlugs)
+    const storedAs = slug === skill.slug ? undefined : slug
+    // A kept duplicate declares its new folder name, so two skills never share one name.
+    const files = storedAs ? withSkillName(skill.files, storedAs) : skill.files
+    try {
+      await mkdir(join(paths.skillsDir, slug))
+      for (const file of files) {
+        const target = join(paths.skillsDir, slug, ...file.path.split('/'))
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(target, file.text, { encoding: 'utf-8', flag: 'wx' })
+      }
+      takenSlugs.add(slug)
+      outcomes.push({
+        kind: 'skill',
+        name: item.name,
+        status: 'imported',
+        storedAs,
+        reason: storedAs ? `与本地重名，已另存为 ${storedAs}（本地那个没动）` : undefined
+      })
+    } catch (err) {
+      outcomes.push({ kind: 'skill', name: item.name, status: 'failed', reason: describeFsError(err) })
+    }
+  }
+
+  const count = (
+    kind: PackImportOutcome['kind'],
+    status: PackImportOutcome['status']
+  ): number => outcomes.filter((outcome) => outcome.kind === kind && outcome.status === status).length
+
+  return {
+    fileName,
+    policy,
+    outcomes,
+    importedEntries: count('entry', 'imported'),
+    importedSkills: count('skill', 'imported'),
+    skipped: count('entry', 'skipped') + count('skill', 'skipped'),
+    failed: count('entry', 'failed') + count('skill', 'failed')
+  }
+}
+
+export function importPack(
+  rootDir: string,
+  filePath: unknown,
+  policy: unknown
+): Promise<PackImportResult> {
+  return serialize(() => importPackUnlocked(rootDir, filePath, policy))
 }

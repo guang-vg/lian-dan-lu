@@ -2460,3 +2460,341 @@ select {
     text-align: left;
   }
 }
+
+/* ── 第7批：朋友「能力包」打包与防冲撞拆包 ─────────────────────────────── */
+
+.pack-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.pack-h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  color: var(--ink-1);
+}
+
+.pack-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.pack-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.pack-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pack-panel-head {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pack-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.pack-panel-tools {
+  display: flex;
+  gap: 4px;
+}
+
+.pack-panel-tools .btn:disabled,
+.pack-foot .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pack-panel-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pack-list {
+  border-top: 1px solid var(--border-subtle);
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.pack-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--ink-1);
+  cursor: pointer;
+}
+
+.pack-row:hover {
+  background: var(--bg-subtle);
+}
+
+.pack-row input[type='checkbox'] {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--ink-1);
+  cursor: pointer;
+}
+
+.pack-row .k-dot,
+.pack-row .hash-mark {
+  flex-shrink: 0;
+}
+
+.pack-group-row {
+  font-weight: 600;
+}
+
+.pack-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pack-slug {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.pack-row .skill-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pack-hint {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.pack-fields {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.pack-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pack-count {
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.pack-result {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pack-drop {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-subtle);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.pack-drop.drag-over {
+  border-color: var(--ink-1);
+  background: var(--bg-hover);
+}
+
+.pack-tips {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+/* 拆包预览弹窗：标题与按钮固定，只有中间内容滚动 */
+.pack-modal {
+  max-width: 640px;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.pack-modal .modal-head {
+  flex-shrink: 0;
+  padding: 18px 20px 12px;
+}
+
+.pack-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 20px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pack-modal .form-actions {
+  flex-shrink: 0;
+  margin-top: 0;
+  padding: 12px 20px 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pack-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.pack-meta .mono {
+  overflow-wrap: anywhere;
+}
+
+.pack-message {
+  font-size: 13px;
+  color: var(--ink-1);
+  background: var(--bg-subtle);
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+
+.pack-counts {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.pack-preview-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pack-items {
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.pack-items-tall {
+  max-height: 300px;
+}
+
+.pack-item-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+}
+
+.pack-item-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.pack-policy {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pack-policy legend {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.pack-policy-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  font-size: 12px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.pack-policy-option.on {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--ink-1);
+}
+
+.pack-policy-option input {
+  margin: 2px 0 0;
+  accent-color: var(--ink-1);
+  cursor: pointer;
+}
+
+.pack-policy-option strong {
+  margin-right: 6px;
+  color: var(--ink-1);
+}
+
+.pack-policy-note {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+@media (max-width: 920px) {
+  .pack-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pack-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

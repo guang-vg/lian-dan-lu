@@ -9,6 +9,7 @@ import { isSafeVersionLabel } from '../core/history'
 import { isDraftFileName } from '../core/inbox'
 import { isSafeQueueFileName } from '../core/queue'
 import { isAgentId } from '../core/agents'
+import { PACK_FILE_EXTENSION, isPackFileName, suggestPackFileName } from '../core/pack'
 import { CORE_SKILL_SLUG, isSafeSkillSlug } from '../core/skills'
 import { suggestSaveFileName } from '../core/template'
 import {
@@ -19,9 +20,12 @@ import {
   deleteSkill,
   ensureVaultInitialized,
   exportAgentSkills,
+  exportPack,
   generateEntryFiles,
   getVaultSubDirPath,
+  importPack,
   moveEntryToTrash,
+  previewPack,
   purgeInboxDraft,
   purgeQueueFile,
   readAgentsState,
@@ -68,6 +72,12 @@ const E2E_QUEUE_FILES = (process.env['LIANDANLU_E2E_QUEUE_FILES']?.trim() || '')
 const E2E_AGENT_HOME = process.env['LIANDANLU_E2E_AGENT_HOME']?.trim() || ''
 const E2E_AGENT_PICK_DIR = process.env['LIANDANLU_E2E_AGENT_PICK_DIR']?.trim() || ''
 const E2E_AGENT_EXPORT_DIR = process.env['LIANDANLU_E2E_AGENT_EXPORT_DIR']?.trim() || ''
+/**
+ * Test-only seams for packs: where the save dialog "saves" the pack, and which file the
+ * "choose a pack" dialog "returns", so an automated run never depends on native dialogs.
+ */
+const E2E_PACK_SAVE_PATH = process.env['LIANDANLU_E2E_PACK_SAVE_PATH']?.trim() || ''
+const E2E_PACK_OPEN_FILE = process.env['LIANDANLU_E2E_PACK_OPEN_FILE']?.trim() || ''
 let lastOutputDir = ''
 
 function requireAgentId(id: unknown): AgentId {
@@ -171,6 +181,45 @@ async function pickAgentDir(
     buttonLabel,
     defaultPath: defaultPath || app.getPath('home'),
     properties: ['openDirectory', 'createDirectory']
+  }
+  const result = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
+}
+
+/** A saved pack always keeps the `.forgepack` extension, whatever the user typed in the dialog. */
+function withPackExtension(filePath: string): string {
+  return isPackFileName(filePath) ? filePath : `${filePath}${PACK_FILE_EXTENSION}`
+}
+
+async function pickPackSavePath(
+  parent: BrowserWindow | null,
+  defaultName: string
+): Promise<string | null> {
+  if (E2E_PACK_SAVE_PATH) return E2E_PACK_SAVE_PATH
+  const options: SaveDialogOptions = {
+    title: '保存能力包',
+    buttonLabel: '保存',
+    defaultPath: join(defaultOutputDir(), defaultName),
+    filters: [{ name: '炼丹炉能力包', extensions: ['forgepack'] }]
+  }
+  const result = parent
+    ? await dialog.showSaveDialog(parent, options)
+    : await dialog.showSaveDialog(options)
+  if (result.canceled || !result.filePath) return null
+  return withPackExtension(result.filePath)
+}
+
+async function pickPackFile(parent: BrowserWindow | null): Promise<string | null> {
+  if (E2E_PACK_OPEN_FILE) return E2E_PACK_OPEN_FILE
+  const options: OpenDialogOptions = {
+    title: '选择朋友发来的能力包',
+    buttonLabel: '打开',
+    defaultPath: defaultOutputDir(),
+    properties: ['openFile'],
+    filters: [{ name: '炼丹炉能力包', extensions: ['forgepack'] }]
   }
   const result = parent
     ? await dialog.showOpenDialog(parent, options)
@@ -557,6 +606,39 @@ app.whenReady().then(async () => {
 
   ipcMain.on('vault:purgeSync', (event, payload: unknown) => {
     event.returnValue = purgeDiscardedNow(vaultRoot, payload)
+  })
+
+  ipcMain.handle('pack:export', async (event, payload: unknown) => {
+    const request = requireRequestObject(payload)
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const targetPath = await pickPackSavePath(parent, suggestPackFileName(new Date()))
+    if (!targetPath) return { cancelled: true }
+
+    const result = await exportPack(vaultRoot, {
+      entryIds: request.entryIds,
+      skillSlugs: request.skillSlugs,
+      sender: request.sender,
+      message: request.message,
+      targetPath
+    })
+    rememberOutputDir(dirname(targetPath))
+    return { cancelled: false, result, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('pack:pick', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    return { path: await pickPackFile(parent) }
+  })
+
+  ipcMain.handle('pack:preview', async (_, filePath: unknown) => previewPack(vaultRoot, filePath))
+
+  ipcMain.handle('pack:import', async (_, filePath: unknown, policy: unknown) => {
+    const result = await importPack(vaultRoot, filePath, policy)
+    return {
+      result,
+      snapshot: await ensureVaultInitialized(vaultRoot),
+      skills: await readSkillsState(vaultRoot)
+    }
   })
 
   createWindow()

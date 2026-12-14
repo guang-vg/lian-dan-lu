@@ -77,6 +77,8 @@ export interface VaultSettings {
   mirrorPrefix: string
   /** Skill directory the user picked for an Agent instead of its default one. */
   agentDirs: Partial<Record<AgentId, string>>
+  /** Name written into packs as the sender; remembered so it is typed only once. */
+  packSender: string
 }
 
 export interface VaultMeta {
@@ -328,4 +330,134 @@ export interface AgentStatus {
 export interface AgentsState {
   agents: AgentStatus[]
   skillCount: number
+}
+
+/* ── 朋友「能力包」：打包与防冲撞拖入拆包 ─────────────────────────────────── */
+
+/** What happens to an item of a pack that collides with something already in the local vault. */
+export type PackConflictPolicy = 'keep-both' | 'skip'
+
+/** One experience as it travels inside a pack: no private note, no reuse count, no version history. */
+export interface PackEntry {
+  id: string
+  kind: EntryKind
+  topic: string
+  title: string
+  summary: string
+  body?: string
+  files?: TemplateFile[]
+  vars?: TemplateVar[]
+  outdated: boolean
+  /** Version label on the sender's machine; shown in the preview only. */
+  version: string
+  /** Update stamp on the sender's machine; shown in the preview only. */
+  updated: string
+}
+
+export interface PackSkillFile {
+  /** Path inside the skill folder, for example `SKILL.md`. */
+  path: string
+  text: string
+}
+
+export interface PackSkill {
+  slug: string
+  files: PackSkillFile[]
+}
+
+export interface PackDocument {
+  format: 'liandanlu-forgepack'
+  formatVersion: number
+  createdAt: string
+  sender: string
+  message: string
+  entries: PackEntry[]
+  skills: PackSkill[]
+}
+
+/**
+ * `new`: nothing like it is here yet; `same`: the local copy has the same content;
+ * `conflict`: something with the same name is here and is never overwritten;
+ * `invalid`: the item could not be read and is left out.
+ */
+export type PackItemStatus = 'new' | 'same' | 'conflict' | 'invalid'
+
+export interface PackEntryPreview {
+  id: string
+  title: string
+  topic: string
+  kind: EntryKind
+  version: string
+  updated: string
+  status: PackItemStatus
+  reason?: string
+  /** True when the pack carried a private note for this entry; it was dropped while reading. */
+  hadPrivateNote: boolean
+}
+
+export interface PackSkillPreview {
+  slug: string
+  name: string
+  topic: string
+  files: number
+  status: PackItemStatus
+  reason?: string
+}
+
+export interface PackPreview {
+  filePath: string
+  fileName: string
+  sender: string
+  message: string
+  createdAt: string
+  entries: PackEntryPreview[]
+  skills: PackSkillPreview[]
+  newEntries: number
+  sameEntries: number
+  conflictEntries: number
+  invalidEntries: number
+  newSkills: number
+  sameSkills: number
+  conflictSkills: number
+  invalidSkills: number
+  /** Private notes found inside the pack and dropped while reading it. */
+  strippedNotes: number
+}
+
+export interface PackImportOutcome {
+  kind: 'entry' | 'skill'
+  name: string
+  status: 'imported' | 'skipped' | 'failed'
+  reason?: string
+  /** Folder name a kept duplicate was stored under; only set when it differs from the original. */
+  storedAs?: string
+}
+
+export interface PackImportResult {
+  fileName: string
+  policy: PackConflictPolicy
+  outcomes: PackImportOutcome[]
+  importedEntries: number
+  importedSkills: number
+  skipped: number
+  failed: number
+}
+
+export interface PackExportRequest {
+  entryIds: string[]
+  skillSlugs: string[]
+  sender: string
+  message: string
+}
+
+export interface PackExportResult {
+  path: string
+  dir: string
+  fileName: string
+  entries: number
+  skills: number
+  /** Private notes that were left out of the pack. */
+  strippedNotes: number
+  /** Plain-language things the user should know about the pack. */
+  warnings: string[]
 }

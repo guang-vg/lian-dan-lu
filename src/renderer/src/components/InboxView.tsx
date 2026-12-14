@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { DragEvent } from 'react'
 import { formatDateTime } from '@core/entryEdit'
 import { getKindInfo } from '@core/format'
+import { isPackFileName } from '@core/pack'
 import { buildDigestPrompt } from '@core/queue'
 import type {
   InboxItem,
@@ -188,7 +189,10 @@ export function InboxView({
   const handleDrop = async (event: DragEvent<HTMLElement>): Promise<void> => {
     event.preventDefault()
     setDragOver(false)
-    const files = Array.from(event.dataTransfer.files)
+    // A friend's pack is not raw material to digest; the window itself opens its unpack preview.
+    const files = Array.from(event.dataTransfer.files).filter(
+      (file) => !isPackFileName(file.name)
+    )
     if (files.length === 0) return
 
     const sourcePaths = window.forgeApi.getDroppedPaths(files)

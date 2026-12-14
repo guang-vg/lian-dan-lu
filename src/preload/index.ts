@@ -4,6 +4,8 @@ import type {
   EntryDraft,
   EntryPatch,
   GenerateRequest,
+  PackConflictPolicy,
+  PackExportRequest,
   SaveFileRequest,
   VaultSubDir
 } from '../core/types'
@@ -45,6 +47,11 @@ const forgeApi: ForgeApi = {
   chooseAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:chooseDir', id),
   resetAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:resetDir', id),
   openAgentDir: (id: AgentId) => ipcRenderer.invoke('agents:openDir', id),
+  exportPack: (request: PackExportRequest) => ipcRenderer.invoke('pack:export', request),
+  pickPackFile: () => ipcRenderer.invoke('pack:pick'),
+  previewPack: (filePath: string) => ipcRenderer.invoke('pack:preview', filePath),
+  importPack: (filePath: string, policy: PackConflictPolicy) =>
+    ipcRenderer.invoke('pack:import', filePath, policy),
   getDroppedPaths: (files: DroppedFile[]) =>
     files
       .map((file) => {

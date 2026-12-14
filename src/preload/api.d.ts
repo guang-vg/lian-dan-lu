@@ -6,6 +6,11 @@ import type {
   GenerateRequest,
   GenerateResponse,
   InboxState,
+  PackConflictPolicy,
+  PackExportRequest,
+  PackExportResult,
+  PackImportResult,
+  PackPreview,
   QueueAddOutcome,
   RestoreResult,
   ReuseResponse,
@@ -117,6 +122,24 @@ export interface ResetAgentDirResult {
   state: AgentsState
 }
 
+export interface ExportPackResult {
+  cancelled: boolean
+  result?: PackExportResult
+  /** Present after a successful export; carries the remembered sender name. */
+  snapshot?: VaultSnapshot
+}
+
+export interface PickPackResult {
+  /** Absolute path of the chosen pack file, or null when the dialog was cancelled. */
+  path: string | null
+}
+
+export interface ImportPackResult {
+  result: PackImportResult
+  snapshot: VaultSnapshot
+  skills: SkillsState
+}
+
 export interface PurgeRequest {
   inbox: string[]
   queue: string[]
@@ -160,6 +183,14 @@ export interface ForgeApi {
   chooseAgentDir: (id: AgentId) => Promise<ChooseAgentDirResult>
   resetAgentDir: (id: AgentId) => Promise<ResetAgentDirResult>
   openAgentDir: (id: AgentId) => Promise<{ ok: boolean }>
+  /** Pack the picked entries and skills into one `.forgepack` file the user chooses where to save. */
+  exportPack: (request: PackExportRequest) => Promise<ExportPackResult>
+  /** Open the native picker for a `.forgepack` file a friend sent. */
+  pickPackFile: () => Promise<PickPackResult>
+  /** Look at a pack without changing anything. */
+  previewPack: (filePath: string) => Promise<PackPreview>
+  /** Merge a pack into the vault; colliding items follow the chosen policy and never overwrite. */
+  importPack: (filePath: string, policy: PackConflictPolicy) => Promise<ImportPackResult>
   /** Real paths of files the user dropped onto the window. */
   getDroppedPaths: (files: File[]) => string[]
   /** Subscribe to "the inbox or queue folder changed on disk"; returns an unsubscribe function. */

@@ -3,14 +3,23 @@ import type {
   AgentConnection,
   AgentId,
   AgentsState,
+  PackExportRequest,
+  PackExportResult,
+  SkillSummary,
   SyncFileOutcome,
   SyncResult,
+  VaultEntry,
   VaultSubDir
 } from '@core/types'
 import { FolderIcon } from './Icons'
+import { PackPanel } from './PackPanel'
 
 interface AgentsViewProps {
   state: AgentsState
+  entries: VaultEntry[]
+  skills: SkillSummary[]
+  /** Name remembered from the last pack. */
+  sender: string
   onRefresh: () => void
   onOpenVaultDir: (subDir: VaultSubDir) => void
   onSync: (id: AgentId) => Promise<SyncResult | null>
@@ -18,6 +27,9 @@ interface AgentsViewProps {
   onChooseDir: (id: AgentId) => Promise<void>
   onResetDir: (id: AgentId) => Promise<void>
   onOpenDir: (id: AgentId) => Promise<void>
+  onExportPack: (request: PackExportRequest) => Promise<PackExportResult | null>
+  onPickPack: () => Promise<void>
+  onOpenDirectory: (dir: string) => void
 }
 
 const CONNECTION_LABEL: Record<AgentConnection, string> = {
@@ -60,13 +72,19 @@ function countText(result: SyncResult): string {
 
 export function AgentsView({
   state,
+  entries,
+  skills,
+  sender,
   onRefresh,
   onOpenVaultDir,
   onSync,
   onExport,
   onChooseDir,
   onResetDir,
-  onOpenDir
+  onOpenDir,
+  onExportPack,
+  onPickPack,
+  onOpenDirectory
 }: AgentsViewProps) {
   const [busy, setBusy] = useState<AgentId | null>(null)
   const [results, setResults] = useState<Partial<Record<AgentId, SyncResult>>>({})
@@ -226,6 +244,15 @@ export function AgentsView({
         <p className="agent-note">
           默认目录按公开资料设置；如果你的 Agent 版本用的不是这个位置，点「更改目录」选它实际用的目录即可。同步只更新炼丹炉自己生成的技能，目录里别的同名技能一律不碰。
         </p>
+
+        <PackPanel
+          entries={entries}
+          skills={skills}
+          sender={sender}
+          onExport={onExportPack}
+          onPickPack={onPickPack}
+          onOpenDirectory={onOpenDirectory}
+        />
       </div>
     </div>
   )

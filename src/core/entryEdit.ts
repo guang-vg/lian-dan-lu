@@ -6,9 +6,9 @@ export const DEFAULT_TOPIC = '日常沉淀'
 
 const ENTRY_KINDS: readonly string[] = ['pitfall', 'template', 'doc']
 const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/
-const MAX_TITLE_LEN = 120
-const MAX_TOPIC_LEN = 40
-const MAX_SUMMARY_LEN = 300
+export const MAX_TITLE_LEN = 120
+export const MAX_TOPIC_LEN = 40
+export const MAX_SUMMARY_LEN = 300
 const MAX_NOTE_LEN = 2000
 export const MAX_CONTENT_LEN = 200_000
 const AUTO_SUMMARY_LEN = 60

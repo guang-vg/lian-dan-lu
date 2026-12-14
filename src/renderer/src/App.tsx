@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_TOPIC } from '@core/entryEdit'
 import { extractTopics } from '@core/format'
+import { isPackFileName } from '@core/pack'
 import type {
   AgentId,
   AgentsState,
@@ -11,6 +12,11 @@ import type {
   InboxItem,
   InboxState,
   NavView,
+  PackConflictPolicy,
+  PackExportRequest,
+  PackExportResult,
+  PackImportResult,
+  PackPreview,
   QueueAddOutcome,
   QueueItem,
   SaveFileResponse,
@@ -29,6 +35,7 @@ import { BrandMarkIcon } from './components/Icons'
 import { InboxView } from './components/InboxView'
 import { LibraryView } from './components/LibraryView'
 import { NewEntryModal } from './components/NewEntryModal'
+import { PackImportModal } from './components/PackImportModal'
 import { Sidebar } from './components/Sidebar'
 import { SkillsView } from './components/SkillsView'
 import { TrashModal } from './components/TrashModal'
@@ -99,6 +106,11 @@ export function App() {
   const [hiddenInbox, setHiddenInbox] = useState<string[]>([])
   const [hiddenQueue, setHiddenQueue] = useState<string[]>([])
   const [hiddenSkills, setHiddenSkills] = useState<string[]>([])
+  /** The friend's pack being looked at before import; null while the unpack dialog is closed. */
+  const [packPreview, setPackPreview] = useState<PackPreview | null>(null)
+  /** What the import did to every item; set once the pack was merged. */
+  const [packResult, setPackResult] = useState<PackImportResult | null>(null)
+  const [packBusy, setPackBusy] = useState(false)
   const pendingInboxRef = useRef<Map<string, number>>(new Map())
   const pendingQueueRef = useRef<Map<string, number>>(new Map())
   const pendingSkillsRef = useRef<Map<string, number>>(new Map())
@@ -253,6 +265,95 @@ export function App() {
       return next.length === prev.length ? prev : next
     })
   }, [inboxState, skillsState])
+
+  /** Look at a friend's pack first; nothing is written until the user confirms the import. */
+  const openPackPreview = useCallback(
+    async (filePath: string): Promise<void> => {
+      try {
+        const preview = await window.forgeApi.previewPack(filePath)
+        setPackResult(null)
+        setPackPreview(preview)
+        setView('agents')
+      } catch (err) {
+        showToast(toUserMessage(err, '这个能力包读不了'))
+      }
+    },
+    [showToast]
+  )
+
+  useEffect(() => {
+    // A pack dropped anywhere on the window opens the unpack preview; other files are left
+    // to the drop zones that want them.
+    const onDrop = (event: DragEvent): void => {
+      const packs = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+        isPackFileName(file.name)
+      )
+      if (packs.length === 0) return
+      event.preventDefault()
+      const paths = window.forgeApi.getDroppedPaths(packs)
+      if (paths.length === 0) {
+        showToast('没有识别到文件，请改用「选择文件…」')
+        return
+      }
+      if (paths.length > 1) showToast('一次拆一个能力包，已打开第一个')
+      void openPackPreview(paths[0])
+    }
+    window.addEventListener('drop', onDrop)
+    return () => window.removeEventListener('drop', onDrop)
+  }, [openPackPreview, showToast])
+
+  const handlePickPack = useCallback(async (): Promise<void> => {
+    try {
+      const res = await window.forgeApi.pickPackFile()
+      if (res.path) await openPackPreview(res.path)
+    } catch {
+      showToast('没有打开文件选择窗口，请稍后重试')
+    }
+  }, [openPackPreview, showToast])
+
+  const handleExportPack = useCallback(
+    async (request: PackExportRequest): Promise<PackExportResult | null> => {
+      try {
+        const res = await window.forgeApi.exportPack(request)
+        if (res.cancelled || !res.result) return null
+        if (res.snapshot) setSnapshot(res.snapshot)
+        showToast(`能力包已保存（${res.result.entries} 条经验 · ${res.result.skills} 个 Skill）`)
+        return res.result
+      } catch (err) {
+        showToast(toUserMessage(err, '打包失败，请重试'))
+        return null
+      }
+    },
+    [showToast]
+  )
+
+  const handleImportPack = useCallback(
+    async (policy: PackConflictPolicy): Promise<void> => {
+      if (!packPreview || packBusy) return
+      setPackBusy(true)
+      try {
+        const res = await window.forgeApi.importPack(packPreview.filePath, policy)
+        setSnapshot(res.snapshot)
+        setSkillsState(res.skills)
+        setPackResult(res.result)
+        void refreshAgents()
+        showToast(
+          `已导入 ${res.result.importedEntries} 条经验、${res.result.importedSkills} 个 Skill`
+        )
+      } catch (err) {
+        showToast(toUserMessage(err, '导入失败，请重试'))
+      } finally {
+        setPackBusy(false)
+      }
+    },
+    [packBusy, packPreview, refreshAgents, showToast]
+  )
+
+  const handleClosePack = useCallback((): void => {
+    if (packBusy) return
+    setPackPreview(null)
+    setPackResult(null)
+  }, [packBusy])
 
   const handleOpenVaultDir = useCallback(
     async (subDir: VaultSubDir = 'root') => {
@@ -840,7 +941,7 @@ export function App() {
                 onChangeSearch={setSearch}
                 selectedId={selectedId}
                 onSelectEntry={setSelectedId}
-                modalOpen={cmdOpen || newOpen || trashOpen}
+                modalOpen={cmdOpen || newOpen || trashOpen || packPreview !== null}
                 topics={topicNames}
                 onNewEntry={() => setNewOpen(true)}
                 onUpdateEntry={handleUpdate}
@@ -902,6 +1003,9 @@ export function App() {
             ) : (
               <AgentsView
                 state={agentsState ?? { agents: [], skillCount: 0 }}
+                entries={entries}
+                skills={skillsState.skills}
+                sender={snapshot.meta.settings.packSender}
                 onRefresh={() => {
                   void refreshAgents()
                 }}
@@ -913,6 +1017,11 @@ export function App() {
                 onChooseDir={handleChooseAgentDir}
                 onResetDir={handleResetAgentDir}
                 onOpenDir={handleOpenAgentDir}
+                onExportPack={handleExportPack}
+                onPickPack={handlePickPack}
+                onOpenDirectory={(dir) => {
+                  void handleOpenDirectory(dir)
+                }}
               />
             )}
           </div>
@@ -945,6 +1054,17 @@ export function App() {
           void handleRestore(id)
         }}
         onOpenTrashDir={() => handleOpenVaultDir('trash')}
+      />
+
+      <PackImportModal
+        open={packPreview !== null}
+        preview={packPreview}
+        result={packResult}
+        busy={packBusy}
+        onImport={(policy) => {
+          void handleImportPack(policy)
+        }}
+        onClose={handleClosePack}
       />
 
       <div

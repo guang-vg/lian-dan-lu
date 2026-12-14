@@ -118,6 +118,8 @@ interface SourceSkill {
   skipped: Array<{ rel: string; reason: string }>
 }
 
+export type { SourceSkill }
+
 async function isFile(targetPath: string): Promise<boolean> {
   try {
     return (await stat(targetPath)).isFile()
@@ -173,7 +175,7 @@ async function walkSkillFolder(
 }
 
 /** List every `skills/<名称>/SKILL.md` folder with the files that belong to it; built-in first. */
-async function collectSkillSources(skillsDir: string): Promise<SourceSkill[]> {
+export async function collectSkillSources(skillsDir: string): Promise<SourceSkill[]> {
   let dirents: Dirent[] = []
   try {
     dirents = await readdir(skillsDir, { withFileTypes: true })
