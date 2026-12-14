@@ -1,0 +1,42 @@
+# 炼丹炉 · Windows 发朋友用的打包配置
+# 用法：npm run dist:win（先构建界面与主进程，再打出安装包和便携版到 release/ 目录）
+# 产物：release/liandanlu-setup-<版本>.exe（安装包）、release/liandanlu-portable-<版本>.exe（免安装便携版）
+appId: com.liandanlu.app
+productName: 炼丹炉
+
+directories:
+  output: release
+  buildResources: resources
+
+# 只打包构建产物；源码、测试和开发依赖都不进安装包
+files:
+  - out/**/*
+  - package.json
+
+asar: true
+
+win:
+  icon: resources/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  # 安装包：不是静默一键装，朋友的每一步都看得见、能改安装位置
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 炼丹炉
+  installerLanguages:
+    - zh_CN
+  language: '2052'
+  artifactName: liandanlu-setup-${version}.exe
+
+portable:
+  artifactName: liandanlu-portable-${version}.exe

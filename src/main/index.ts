@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { rmdirSync, unlinkSync, watch } from 'fs'
-import { stat } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import { dirname, isAbsolute, join } from 'path'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
@@ -10,12 +10,14 @@ import { isDraftFileName } from '../core/inbox'
 import { isSafeQueueFileName } from '../core/queue'
 import { isAgentId } from '../core/agents'
 import { PACK_FILE_EXTENSION, isPackFileName, suggestPackFileName } from '../core/pack'
+import { checkForUpdate, isAllowedUpdateUrl } from '../core/update'
 import { CORE_SKILL_SLUG, isSafeSkillSlug } from '../core/skills'
 import { suggestSaveFileName } from '../core/template'
 import {
   acceptInboxDraft,
   addQueueFiles,
   condenseTopicSkill,
+  createBackup,
   createEntry,
   deleteSkill,
   ensureVaultInitialized,
@@ -31,19 +33,24 @@ import {
   readAgentsState,
   readEntry,
   readEntryVersion,
+  inspectBackup,
   readInboxState,
+  readSettings,
   readSkill,
   readSkillsState,
   recordEntryReuse,
   resetAgentDir,
   resolveVaultPaths,
+  restoreBackup,
   restoreCoreSkill,
   restoreEntryFromTrash,
   rollbackEntryVersion,
   saveEntryFile,
   setAgentDir,
+  suggestBackupFileName,
   syncAgentSkills,
-  updateEntry
+  updateEntry,
+  updateSettings
 } from '../core/vault'
 import type { AgentEnv } from '../core/vault'
 import type { AgentId, VaultSubDir } from '../core/types'
@@ -78,6 +85,15 @@ const E2E_AGENT_EXPORT_DIR = process.env['LIANDANLU_E2E_AGENT_EXPORT_DIR']?.trim
  */
 const E2E_PACK_SAVE_PATH = process.env['LIANDANLU_E2E_PACK_SAVE_PATH']?.trim() || ''
 const E2E_PACK_OPEN_FILE = process.env['LIANDANLU_E2E_PACK_OPEN_FILE']?.trim() || ''
+/**
+ * Test-only seams for backups and the update check: where the backup save dialog "saves", which
+ * file the restore dialog "returns", and a JSON file `{ "status": 200, "body": {...} }` that
+ * stands in for GitHub's answer, so an automated run never depends on dialogs or the network.
+ */
+const E2E_BACKUP_SAVE_PATH = process.env['LIANDANLU_E2E_BACKUP_SAVE_PATH']?.trim() || ''
+const E2E_BACKUP_OPEN_FILE = process.env['LIANDANLU_E2E_BACKUP_OPEN_FILE']?.trim() || ''
+const E2E_UPDATE_FIXTURE = process.env['LIANDANLU_E2E_UPDATE_FIXTURE']?.trim() || ''
+const E2E_UPDATE_OFFLINE = process.env['LIANDANLU_E2E_UPDATE_OFFLINE']?.trim() === '1'
 let lastOutputDir = ''
 
 function requireAgentId(id: unknown): AgentId {
@@ -228,11 +244,53 @@ async function pickPackFile(parent: BrowserWindow | null): Promise<string | null
   return result.filePaths[0]
 }
 
+async function pickBackupSavePath(
+  parent: BrowserWindow | null,
+  defaultName: string
+): Promise<string | null> {
+  if (E2E_BACKUP_SAVE_PATH) return E2E_BACKUP_SAVE_PATH
+  const options: SaveDialogOptions = {
+    title: '保存备份',
+    buttonLabel: '保存',
+    defaultPath: join(defaultOutputDir(), defaultName),
+    filters: [{ name: '炼丹炉备份', extensions: ['zip'] }]
+  }
+  const result = parent
+    ? await dialog.showSaveDialog(parent, options)
+    : await dialog.showSaveDialog(options)
+  if (result.canceled || !result.filePath) return null
+  return result.filePath
+}
+
+async function pickBackupFile(parent: BrowserWindow | null): Promise<string | null> {
+  if (E2E_BACKUP_OPEN_FILE) return E2E_BACKUP_OPEN_FILE
+  const options: OpenDialogOptions = {
+    title: '选择要恢复的备份文件',
+    buttonLabel: '打开',
+    defaultPath: defaultOutputDir(),
+    properties: ['openFile'],
+    filters: [{ name: '炼丹炉备份', extensions: ['zip'] }]
+  }
+  const result = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
+}
+
+/** Stand in for GitHub's answer during an automated run. */
+async function updateFixtureFetch(): Promise<Response> {
+  const raw = JSON.parse(await readFile(E2E_UPDATE_FIXTURE, 'utf-8')) as { status?: unknown; body?: unknown }
+  const status = typeof raw.status === 'number' ? raw.status : 200
+  const body = raw.body !== undefined ? JSON.stringify(raw.body) : JSON.stringify(raw)
+  return new Response(body, { status, headers: { 'Content-Type': 'application/json' } })
+}
+
 /**
  * Tell the window when an Agent (or the user) changes the inbox or queue folders, so new drafts
  * appear on their own. Watching is best effort; the UI also refreshes when the view is opened.
  */
-function watchOpenFolders(vaultRoot: string, getWindow: () => BrowserWindow | null): void {
+function watchOpenFolders(vaultRoot: string, getWindow: () => BrowserWindow | null): () => void {
   const paths = resolveVaultPaths(vaultRoot)
   let timer: NodeJS.Timeout | null = null
   const notify = (): void => {
@@ -244,11 +302,21 @@ function watchOpenFolders(vaultRoot: string, getWindow: () => BrowserWindow | nu
     }, 250)
   }
 
+  const watchers: Array<ReturnType<typeof watch>> = []
   for (const dir of [paths.inboxDir, paths.queueDir]) {
     try {
-      watch(dir, { persistent: false }, notify)
+      watchers.push(watch(dir, { persistent: false }, notify))
     } catch {
       // A folder that cannot be watched simply falls back to the manual refresh.
+    }
+  }
+  return () => {
+    for (const watcher of watchers) {
+      try {
+        watcher.close()
+      } catch {
+        // Already closed.
+      }
     }
   }
 }
@@ -641,8 +709,70 @@ app.whenReady().then(async () => {
     }
   })
 
+  ipcMain.handle('settings:update', async (_, patch: unknown) => updateSettings(vaultRoot, patch))
+
+  ipcMain.handle('backup:create', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const targetPath = await pickBackupSavePath(parent, suggestBackupFileName(new Date()))
+    if (!targetPath) return { cancelled: true }
+    const result = await createBackup(vaultRoot, targetPath)
+    rememberOutputDir(dirname(targetPath))
+    return { cancelled: false, result, snapshot: await ensureVaultInitialized(vaultRoot) }
+  })
+
+  ipcMain.handle('backup:pick', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    return { path: await pickBackupFile(parent) }
+  })
+
+  ipcMain.handle('backup:inspect', async (_, filePath: unknown) => inspectBackup(vaultRoot, filePath))
+
+  ipcMain.handle('backup:restore', async (_, filePath: unknown) => {
+    const result = await restoreBackup(vaultRoot, filePath)
+    // The inbox and queue folders were replaced; watch the new ones.
+    rewatch()
+    return {
+      result,
+      snapshot: await ensureVaultInitialized(vaultRoot),
+      skills: await readSkillsState(vaultRoot),
+      state: await readInboxState(vaultRoot)
+    }
+  })
+
+  ipcMain.handle('update:check', async () => {
+    const { updateRepo, mirrorPrefix } = await readSettings(vaultRoot)
+    const fetchImpl = E2E_UPDATE_OFFLINE
+      ? ((() => Promise.reject(new Error('offline'))) as typeof fetch)
+      : E2E_UPDATE_FIXTURE
+        ? (updateFixtureFetch as typeof fetch)
+        : undefined
+    return checkForUpdate({
+      repo: updateRepo,
+      currentVersion: app.getVersion(),
+      mirrorPrefix,
+      fetchImpl
+    })
+  })
+
+  ipcMain.handle('update:open', async (_, url: unknown) => {
+    const { mirrorPrefix } = await readSettings(vaultRoot)
+    if (!isAllowedUpdateUrl(url, mirrorPrefix)) return { ok: false }
+    try {
+      await shell.openExternal(String(url))
+    } catch {
+      return { ok: false }
+    }
+    return { ok: true }
+  })
+
+  let stopWatching: (() => void) | null = null
+  const rewatch = (): void => {
+    stopWatching?.()
+    stopWatching = watchOpenFolders(vaultRoot, () => BrowserWindow.getAllWindows()[0] ?? null)
+  }
+
   createWindow()
-  watchOpenFolders(vaultRoot, () => BrowserWindow.getAllWindows()[0] ?? null)
+  rewatch()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

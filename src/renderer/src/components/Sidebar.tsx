@@ -20,6 +20,10 @@ interface SidebarProps {
   agents: AgentStatus[]
   appVersion: string
   onOpenVaultDir: (subDir?: VaultSubDir) => void
+  onBackup: () => void
+  onRestore: () => void
+  onCheckUpdate: () => void
+  onOpenSettings: () => void
 }
 
 const NAV_ITEMS: Array<{ key: NavView; label: string }> = [
@@ -53,7 +57,11 @@ export function Sidebar({
   skillCount,
   agents,
   appVersion,
-  onOpenVaultDir
+  onOpenVaultDir,
+  onBackup,
+  onRestore,
+  onCheckUpdate,
+  onOpenSettings
 }: SidebarProps) {
   const activeIdx = Math.max(
     0,
@@ -142,6 +150,20 @@ export function Sidebar({
             </div>
           )
         })}
+        <div className="foot-tools">
+          <button type="button" className="subtle-btn" onClick={onBackup}>
+            备份
+          </button>
+          <button type="button" className="subtle-btn" onClick={onRestore}>
+            恢复
+          </button>
+          <button type="button" className="subtle-btn" onClick={onCheckUpdate}>
+            检查更新
+          </button>
+          <button type="button" className="subtle-btn" onClick={onOpenSettings}>
+            设置
+          </button>
+        </div>
         <div className="foot-actions">
           <button type="button" className="subtle-btn" onClick={() => onOpenVaultDir('root')}>
             打开经验目录

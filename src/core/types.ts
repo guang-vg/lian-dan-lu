@@ -79,6 +79,10 @@ export interface VaultSettings {
   agentDirs: Partial<Record<AgentId, string>>
   /** Name written into packs as the sender; remembered so it is typed only once. */
   packSender: string
+  /** `用户名/仓库名` of the GitHub repository releases are published to; empty until set. */
+  updateRepo: string
+  /** Entry count the backup reminder counts from. */
+  entriesAtLastBackup: number
 }
 
 export interface VaultMeta {
@@ -331,6 +335,84 @@ export interface AgentsState {
   agents: AgentStatus[]
   skillCount: number
 }
+
+/* ── 整库备份恢复、设置与检查更新 ─────────────────────────────────────────── */
+
+/** Settings the user can change from the settings dialog. */
+export interface SettingsPatch {
+  /** Remind after this many new entries since the last backup; `0` turns the reminder off. */
+  backupReminderInterval?: number
+  /** Optional domestic mirror; GitHub download addresses are appended to it. */
+  mirrorPrefix?: string
+  /** `用户名/仓库名` or any GitHub address of the repository releases are published to. */
+  updateRepo?: string
+  /** Entry count the reminder counts from; set after a backup or after the user was reminded. */
+  entriesAtLastBackup?: number
+}
+
+export interface BackupResult {
+  path: string
+  dir: string
+  fileName: string
+  bytes: number
+  entries: number
+  skills: number
+  files: number
+  createdAt: string
+  /** Files that could not be read or are not plain files; they are not in the backup. */
+  skipped: string[]
+}
+
+/** What a backup holds and what the vault holds right now, shown before a restore. */
+export interface BackupPreview {
+  filePath: string
+  fileName: string
+  bytes: number
+  createdAt: string
+  entries: number
+  skills: number
+  inbox: number
+  queue: number
+  trash: number
+  files: number
+  currentEntries: number
+  currentSkills: number
+  currentInbox: number
+  currentQueue: number
+}
+
+export interface BackupRestoreResult {
+  /** Where the vault as it was before the restore was parked automatically. */
+  safetyPath: string
+  entries: number
+  skills: number
+  files: number
+  bytes: number
+}
+
+export interface UpdateAsset {
+  name: string
+  size: number
+  /** Where the file is downloaded from; already routed through the mirror when one is set. */
+  url: string
+}
+
+export interface UpdateRelease {
+  /** Version without the leading `v`, for example `0.2.0`. */
+  version: string
+  tag: string
+  name: string
+  publishedAt: string
+  /** Release page; already routed through the mirror when one is set. */
+  pageUrl: string
+  installer?: UpdateAsset
+  portable?: UpdateAsset
+}
+
+export type UpdateCheck =
+  | { status: 'available'; current: string; latest: UpdateRelease; mirrored: boolean }
+  | { status: 'up-to-date'; current: string; latest: UpdateRelease; mirrored: boolean }
+  | { status: 'failed'; current: string; reason: string }
 
 /* ── 朋友「能力包」：打包与防冲撞拖入拆包 ─────────────────────────────────── */
 

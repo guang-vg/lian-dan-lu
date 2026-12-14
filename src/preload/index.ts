@@ -7,6 +7,7 @@ import type {
   PackConflictPolicy,
   PackExportRequest,
   SaveFileRequest,
+  SettingsPatch,
   VaultSubDir
 } from '../core/types'
 import type { ForgeApi, PurgeCount, PurgeRequest } from './api'
@@ -52,6 +53,13 @@ const forgeApi: ForgeApi = {
   previewPack: (filePath: string) => ipcRenderer.invoke('pack:preview', filePath),
   importPack: (filePath: string, policy: PackConflictPolicy) =>
     ipcRenderer.invoke('pack:import', filePath, policy),
+  updateSettings: (patch: SettingsPatch) => ipcRenderer.invoke('settings:update', patch),
+  createBackup: () => ipcRenderer.invoke('backup:create'),
+  pickBackupFile: () => ipcRenderer.invoke('backup:pick'),
+  inspectBackup: (filePath: string) => ipcRenderer.invoke('backup:inspect', filePath),
+  restoreBackup: (filePath: string) => ipcRenderer.invoke('backup:restore', filePath),
+  checkForUpdate: () => ipcRenderer.invoke('update:check'),
+  openUpdateUrl: (url: string) => ipcRenderer.invoke('update:open', url),
   getDroppedPaths: (files: DroppedFile[]) =>
     files
       .map((file) => {

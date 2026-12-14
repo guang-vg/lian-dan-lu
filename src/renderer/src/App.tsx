@@ -5,6 +5,8 @@ import { isPackFileName } from '@core/pack'
 import type {
   AgentId,
   AgentsState,
+  BackupPreview,
+  BackupRestoreResult,
   EntryDraft,
   EntryKind,
   EntryPatch,
@@ -23,9 +25,12 @@ import type {
   SkillDetail,
   SkillSummary,
   SkillsState,
+  SettingsPatch,
   SyncResult,
   TemplateVar,
+  UpdateCheck,
   VaultEntry,
+  VaultSettings,
   VaultSnapshot,
   VaultSubDir
 } from '@core/types'
@@ -36,14 +41,26 @@ import { InboxView } from './components/InboxView'
 import { LibraryView } from './components/LibraryView'
 import { NewEntryModal } from './components/NewEntryModal'
 import { PackImportModal } from './components/PackImportModal'
+import { RestoreModal } from './components/RestoreModal'
+import { SettingsModal } from './components/SettingsModal'
 import { Sidebar } from './components/Sidebar'
 import { SkillsView } from './components/SkillsView'
 import { TrashModal } from './components/TrashModal'
+import { UpdateModal } from './components/UpdateModal'
+
+interface ToastAction {
+  label: string
+  run: () => void
+}
 
 interface ToastState {
   id: number
   message: string
   undo?: () => void
+  /** A second kind of button: one plain action, for example "备份". */
+  action?: ToastAction
+  /** Called once the toast disappears on its own. */
+  onExpire?: () => void
 }
 
 /** Files or skills that are hidden right away and deleted for good once the undo time runs out. */
@@ -51,9 +68,19 @@ type PendingKind = 'inbox' | 'queue' | 'skill'
 
 const UNDO_TOAST_MS = 5000
 const INFO_TOAST_MS = 2400
+/** A toast with an action stays long enough to be read and clicked. */
+const ACTION_TOAST_MS = 12000
 /** Safety net next to the folder watcher: re-read the inbox while the user is looking at it. */
 const INBOX_POLL_MS = 3000
 const EMPTY_SKILLS: SkillsState = { skills: [], topics: [], minEntries: 2 }
+const EMPTY_SETTINGS: VaultSettings = {
+  backupReminderInterval: 10,
+  mirrorPrefix: '',
+  agentDirs: {},
+  packSender: '',
+  updateRepo: '',
+  entriesAtLastBackup: 0
+}
 let toastSeq = 0
 
 function toUserMessage(err: unknown, fallback: string): string {
@@ -111,18 +138,41 @@ export function App() {
   /** What the import did to every item; set once the pack was merged. */
   const [packResult, setPackResult] = useState<PackImportResult | null>(null)
   const [packBusy, setPackBusy] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  /** The backup being looked at before a restore; null while that dialog is closed. */
+  const [restorePreview, setRestorePreview] = useState<BackupPreview | null>(null)
+  const [restoreResult, setRestoreResult] = useState<BackupRestoreResult | null>(null)
+  const [restoreBusy, setRestoreBusy] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateResult, setUpdateResult] = useState<UpdateCheck | null>(null)
+  /** True once the backup reminder was shown, so it appears once per threshold, not on every change. */
+  const remindedRef = useRef(false)
   const pendingInboxRef = useRef<Map<string, number>>(new Map())
   const pendingQueueRef = useRef<Map<string, number>>(new Map())
   const pendingSkillsRef = useRef<Map<string, number>>(new Map())
 
-  const showToast = useCallback((message: string, undo?: () => void) => {
-    toastSeq += 1
-    setToast({ id: toastSeq, message, undo })
-  }, [])
+  const showToast = useCallback(
+    (
+      message: string,
+      undo?: () => void,
+      extra?: { action?: ToastAction; onExpire?: () => void }
+    ) => {
+      toastSeq += 1
+      setToast({ id: toastSeq, message, undo, action: extra?.action, onExpire: extra?.onExpire })
+    },
+    []
+  )
 
   useEffect(() => {
     if (!toast) return
-    const timer = setTimeout(() => setToast(null), toast.undo ? UNDO_TOAST_MS : INFO_TOAST_MS)
+    const timer = setTimeout(
+      () => {
+        setToast(null)
+        toast.onExpire?.()
+      },
+      toast.undo ? UNDO_TOAST_MS : toast.action ? ACTION_TOAST_MS : INFO_TOAST_MS
+    )
     return () => clearTimeout(timer)
   }, [toast])
 
@@ -354,6 +404,136 @@ export function App() {
     setPackPreview(null)
     setPackResult(null)
   }, [packBusy])
+
+  const handleSaveSettings = useCallback(
+    async (patch: SettingsPatch): Promise<string | null> => {
+      try {
+        setSnapshot(await window.forgeApi.updateSettings(patch))
+        showToast('设置已保存')
+        return null
+      } catch (err) {
+        return toUserMessage(err, '设置保存失败')
+      }
+    },
+    [showToast]
+  )
+
+  const handleBackup = useCallback(async (): Promise<void> => {
+    try {
+      const res = await window.forgeApi.createBackup()
+      if (res.cancelled || !res.result) return
+      if (res.snapshot) setSnapshot(res.snapshot)
+      showToast(`备份已保存（${res.result.entries} 条经验 · ${res.result.skills} 个 Skill）`)
+    } catch (err) {
+      showToast(toUserMessage(err, '备份失败，请重试'))
+    }
+  }, [showToast])
+
+  const handlePickRestore = useCallback(async (): Promise<void> => {
+    try {
+      const picked = await window.forgeApi.pickBackupFile()
+      if (!picked.path) return
+      const preview = await window.forgeApi.inspectBackup(picked.path)
+      setRestoreResult(null)
+      setRestorePreview(preview)
+    } catch (err) {
+      showToast(toUserMessage(err, '这个备份文件读不了'))
+    }
+  }, [showToast])
+
+  const handleConfirmRestore = useCallback(async (): Promise<void> => {
+    if (!restorePreview || restoreBusy) return
+    setRestoreBusy(true)
+    try {
+      const res = await window.forgeApi.restoreBackup(restorePreview.filePath)
+      setSnapshot(res.snapshot)
+      setSkillsState(res.skills)
+      setInboxState(res.state)
+      setRestoreResult(res.result)
+      setSelectedId(null)
+      void refreshAgents()
+      showToast(`已恢复到备份里的 ${res.result.entries} 条经验、${res.result.skills} 个 Skill`)
+    } catch (err) {
+      showToast(toUserMessage(err, '恢复失败，请重试'))
+    } finally {
+      setRestoreBusy(false)
+    }
+  }, [refreshAgents, restoreBusy, restorePreview, showToast])
+
+  const handleCloseRestore = useCallback((): void => {
+    if (restoreBusy) return
+    setRestorePreview(null)
+    setRestoreResult(null)
+  }, [restoreBusy])
+
+  const runUpdateCheck = useCallback(async (): Promise<void> => {
+    setUpdateOpen(true)
+    setUpdateChecking(true)
+    setUpdateResult(null)
+    try {
+      setUpdateResult(await window.forgeApi.checkForUpdate())
+    } catch (err) {
+      setUpdateResult({
+        status: 'failed',
+        current: appVersion,
+        reason: toUserMessage(err, '检查更新失败')
+      })
+    } finally {
+      setUpdateChecking(false)
+    }
+  }, [appVersion])
+
+  const handleOpenUpdateUrl = useCallback(
+    async (url: string): Promise<void> => {
+      try {
+        const res = await window.forgeApi.openUpdateUrl(url)
+        if (!res.ok) showToast('没能打开下载页面，请稍后重试')
+      } catch {
+        showToast('没能打开下载页面')
+      }
+    },
+    [showToast]
+  )
+
+  /** True once enough new entries piled up since the last backup to warrant a gentle reminder. */
+  const reminderDue = useMemo(() => {
+    if (!snapshot) return false
+    const { backupReminderInterval, entriesAtLastBackup } = snapshot.meta.settings
+    return (
+      backupReminderInterval > 0 &&
+      snapshot.entries.length - entriesAtLastBackup >= backupReminderInterval
+    )
+  }, [snapshot])
+
+  useEffect(() => {
+    if (!reminderDue || !snapshot || remindedRef.current) {
+      if (!reminderDue) remindedRef.current = false
+      return
+    }
+    remindedRef.current = true
+    const count = snapshot.entries.length
+    const markSeen = (): void => {
+      // Counting starts again from here, whether the user backs up now or later.
+      void window.forgeApi
+        .updateSettings({ entriesAtLastBackup: count })
+        .then(setSnapshot)
+        .catch(() => {})
+    }
+    showToast(
+      `已经新攒了 ${count - snapshot.meta.settings.entriesAtLastBackup} 条经验，记得备份一下`,
+      undefined,
+      {
+        action: {
+          label: '立即备份',
+          run: () => {
+            markSeen()
+            void handleBackup()
+          }
+        },
+        onExpire: markSeen
+      }
+    )
+  }, [handleBackup, reminderDue, showToast, snapshot])
 
   const handleOpenVaultDir = useCallback(
     async (subDir: VaultSubDir = 'root') => {
@@ -862,6 +1042,16 @@ export function App() {
           agents={agentsState?.agents ?? []}
           appVersion={appVersion}
           onOpenVaultDir={handleOpenVaultDir}
+          onBackup={() => {
+            void handleBackup()
+          }}
+          onRestore={() => {
+            void handlePickRestore()
+          }}
+          onCheckUpdate={() => {
+            void runUpdateCheck()
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
 
         <main className="main-stage">
@@ -941,7 +1131,15 @@ export function App() {
                 onChangeSearch={setSearch}
                 selectedId={selectedId}
                 onSelectEntry={setSelectedId}
-                modalOpen={cmdOpen || newOpen || trashOpen || packPreview !== null}
+                modalOpen={
+                  cmdOpen ||
+                  newOpen ||
+                  trashOpen ||
+                  packPreview !== null ||
+                  settingsOpen ||
+                  restorePreview !== null ||
+                  updateOpen
+                }
                 topics={topicNames}
                 onNewEntry={() => setNewOpen(true)}
                 onUpdateEntry={handleUpdate}
@@ -1067,6 +1265,37 @@ export function App() {
         onClose={handleClosePack}
       />
 
+      <SettingsModal
+        open={settingsOpen}
+        settings={snapshot?.meta.settings ?? EMPTY_SETTINGS}
+        onSave={handleSaveSettings}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <RestoreModal
+        open={restorePreview !== null}
+        preview={restorePreview}
+        result={restoreResult}
+        busy={restoreBusy}
+        onConfirm={() => {
+          void handleConfirmRestore()
+        }}
+        onClose={handleCloseRestore}
+      />
+
+      <UpdateModal
+        open={updateOpen}
+        checking={updateChecking}
+        result={updateResult}
+        onRetry={() => {
+          void runUpdateCheck()
+        }}
+        onOpenUrl={(url) => {
+          void handleOpenUpdateUrl(url)
+        }}
+        onClose={() => setUpdateOpen(false)}
+      />
+
       <div
         className={`toast ${toast ? 'show' : ''} ${toast?.undo ? 'counting' : ''}`}
         role="status"
@@ -1075,6 +1304,11 @@ export function App() {
         {toast?.undo && (
           <button type="button" className="btn btn-sm" onClick={toast.undo}>
             撤销
+          </button>
+        )}
+        {toast?.action && (
+          <button type="button" className="btn btn-sm" onClick={toast.action.run}>
+            {toast.action.label}
           </button>
         )}
         {toast?.undo && <div className="toast-line" key={toast.id} />}

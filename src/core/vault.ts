@@ -1,8 +1,19 @@
 import { randomBytes } from 'crypto'
 import { constants } from 'fs'
 import type { Dirent } from 'fs'
-import { copyFile, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from 'fs/promises'
-import { basename, dirname, isAbsolute, join } from 'path'
+import {
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+  writeFile
+} from 'fs/promises'
+import { basename, dirname, isAbsolute, join, relative } from 'path'
 import {
   AGENT_DEFINITIONS,
   buildGuide,
@@ -61,6 +72,9 @@ import type {
   AgentId,
   AgentStatus,
   AgentsState,
+  BackupPreview,
+  BackupRestoreResult,
+  BackupResult,
   GenerateResult,
   InboxItem,
   InboxState,
@@ -77,6 +91,7 @@ import type {
   QueueAddOutcome,
   QueueItem,
   RestoreResult,
+  SettingsPatch,
   SkillDetail,
   SkillSummary,
   SkillsState,
@@ -86,9 +101,13 @@ import type {
   VaultEntry,
   VaultMeta,
   VaultPaths,
+  VaultSettings,
   VaultSnapshot,
   VaultSubDir
 } from './types'
+import { MAX_REPO_LEN, normalizeMirror, parseRepo } from './update'
+import { ZIP_MAX_ARCHIVE_BYTES, createZip, isSafeArchivePath, readZip } from './zip'
+import type { ZipEntry, ZipSourceFile } from './zip'
 
 let vaultQueue: Promise<unknown> = Promise.resolve()
 
@@ -114,9 +133,23 @@ const DEFAULT_META = (now: string): VaultMeta => ({
     backupReminderInterval: 10,
     mirrorPrefix: '',
     agentDirs: {},
-    packSender: ''
+    packSender: '',
+    updateRepo: '',
+    entriesAtLastBackup: 0
   }
 })
+
+/** Keep only a whole number of entries between 0 and 1000; anything else falls back to `fallback`. */
+function readReminderInterval(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 1000
+    ? value
+    : fallback
+}
+
+/** Keep only a whole count that is not negative; anything else falls back to `fallback`. */
+function readCount(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback
+}
 
 /** Keep only the skill directories the user really picked: a known Agent and an absolute path. */
 function readAgentDirs(value: unknown): Partial<Record<AgentId, string>> {
@@ -190,10 +223,10 @@ async function readMetaSafely(metaFile: string): Promise<VaultMeta | null> {
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : base.createdAt,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : base.updatedAt,
       settings: {
-        backupReminderInterval:
-          typeof parsed.settings?.backupReminderInterval === 'number'
-            ? parsed.settings.backupReminderInterval
-            : base.settings.backupReminderInterval,
+        backupReminderInterval: readReminderInterval(
+          parsed.settings?.backupReminderInterval,
+          base.settings.backupReminderInterval
+        ),
         mirrorPrefix:
           typeof parsed.settings?.mirrorPrefix === 'string'
             ? parsed.settings.mirrorPrefix
@@ -202,7 +235,15 @@ async function readMetaSafely(metaFile: string): Promise<VaultMeta | null> {
         packSender:
           typeof parsed.settings?.packSender === 'string'
             ? parsed.settings.packSender.slice(0, MAX_SENDER_LEN)
-            : base.settings.packSender
+            : base.settings.packSender,
+        updateRepo:
+          typeof parsed.settings?.updateRepo === 'string'
+            ? parsed.settings.updateRepo.slice(0, MAX_REPO_LEN)
+            : base.settings.updateRepo,
+        entriesAtLastBackup: readCount(
+          parsed.settings?.entriesAtLastBackup,
+          base.settings.entriesAtLastBackup
+        )
       }
     }
   } catch {
@@ -1932,4 +1973,388 @@ export function importPack(
   policy: unknown
 ): Promise<PackImportResult> {
   return serialize(() => importPackUnlocked(rootDir, filePath, policy))
+}
+
+/* ── 整库备份与恢复、设置 ──────────────────────────────────────────────────── */
+
+/** Default file name offered by the save dialog when backing up. */
+export function suggestBackupFileName(now: Date = new Date()): string {
+  const two = (value: number): string => String(value).padStart(2, '0')
+  const stamp = [
+    now.getFullYear(),
+    two(now.getMonth() + 1),
+    two(now.getDate()),
+    '-',
+    two(now.getHours()),
+    two(now.getMinutes()),
+    two(now.getSeconds())
+  ].join('')
+  return `炼丹炉备份-${stamp}.zip`
+}
+
+/** True when `target` is a file inside the folder `root` (a backup must never live in the vault). */
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+async function readSettingsUnlocked(rootDir: string): Promise<VaultSettings> {
+  return (await readMetaOrDefault(resolveVaultPaths(rootDir))).settings
+}
+
+export function readSettings(rootDir: string): Promise<VaultSettings> {
+  return serialize(() => readSettingsUnlocked(rootDir))
+}
+
+async function updateSettingsUnlocked(
+  rootDir: string,
+  patchInput: unknown
+): Promise<VaultSnapshot> {
+  if (!patchInput || typeof patchInput !== 'object' || Array.isArray(patchInput)) {
+    throw new Error('设置内容无效')
+  }
+  const patch = patchInput as SettingsPatch
+  const paths = resolveVaultPaths(rootDir)
+  const meta = await readMetaOrDefault(paths)
+
+  if (patch.backupReminderInterval !== undefined) {
+    const value = patch.backupReminderInterval
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 1000) {
+      throw new Error('备份提醒间隔请填 0 到 1000 之间的整数')
+    }
+    meta.settings.backupReminderInterval = value
+  }
+  if (patch.mirrorPrefix !== undefined) {
+    const mirror = normalizeMirror(patch.mirrorPrefix)
+    if (!mirror.ok) throw new Error(mirror.reason)
+    meta.settings.mirrorPrefix =
+      typeof patch.mirrorPrefix === 'string' ? patch.mirrorPrefix.trim() : ''
+  }
+  if (patch.updateRepo !== undefined) {
+    const raw = typeof patch.updateRepo === 'string' ? patch.updateRepo.trim() : ''
+    if (raw) {
+      const repo = parseRepo(raw)
+      if (!repo.ok) throw new Error(repo.reason)
+      meta.settings.updateRepo = `${repo.owner}/${repo.repo}`
+    } else {
+      meta.settings.updateRepo = ''
+    }
+  }
+  if (patch.entriesAtLastBackup !== undefined) {
+    const value = patch.entriesAtLastBackup
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw new Error('备份提醒的起点无效')
+    }
+    meta.settings.entriesAtLastBackup = value
+  }
+
+  meta.updatedAt = new Date().toISOString()
+  await writeJsonUtf8(paths.metaFile, meta)
+  return ensureVaultUnlocked(rootDir)
+}
+
+export function updateSettings(rootDir: string, patch: unknown): Promise<VaultSnapshot> {
+  return serialize(() => updateSettingsUnlocked(rootDir, patch))
+}
+
+interface VaultFile {
+  rel: string
+  path: string
+}
+
+/** List every plain file of the vault; links and unreadable names are left out and reported. */
+async function walkVaultFiles(
+  dir: string,
+  prefix: string,
+  out: VaultFile[],
+  skipped: string[]
+): Promise<void> {
+  let dirents: Dirent[] = []
+  try {
+    dirents = await readdir(dir, { withFileTypes: true })
+  } catch {
+    skipped.push(prefix || '.')
+    return
+  }
+  for (const dirent of dirents.sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = prefix ? `${prefix}/${dirent.name}` : dirent.name
+    if (dirent.isSymbolicLink() || (!dirent.isDirectory() && !dirent.isFile())) {
+      skipped.push(rel)
+      continue
+    }
+    if (dirent.isDirectory()) {
+      await walkVaultFiles(join(dir, dirent.name), rel, out, skipped)
+      continue
+    }
+    if (!isSafeArchivePath(rel)) {
+      skipped.push(rel)
+      continue
+    }
+    out.push({ rel, path: join(dir, dirent.name) })
+  }
+}
+
+async function createBackupUnlocked(
+  rootDir: string,
+  targetPathInput: unknown
+): Promise<BackupResult> {
+  if (typeof targetPathInput !== 'string' || !isAbsolute(targetPathInput)) {
+    throw new Error('请选择有效的保存位置')
+  }
+  const targetPath = /\.zip$/i.test(targetPathInput) ? targetPathInput : `${targetPathInput}.zip`
+  const paths = resolveVaultPaths(rootDir)
+  if (isInside(paths.root, targetPath)) {
+    throw new Error('备份不能存进经验库文件夹里，请换一个位置')
+  }
+
+  const found: VaultFile[] = []
+  const skipped: string[] = []
+  await walkVaultFiles(paths.root, '', found, skipped)
+
+  const sources: ZipSourceFile[] = []
+  for (const file of found) {
+    try {
+      const [data, info] = await Promise.all([readFile(file.path), stat(file.path)])
+      sources.push({ name: file.rel, data, mtime: info.mtime })
+    } catch {
+      skipped.push(file.rel)
+    }
+  }
+
+  const zip = await createZip(sources)
+  try {
+    await mkdir(dirname(targetPath), { recursive: true })
+    await writeFile(targetPath, zip)
+  } catch (err) {
+    throw new Error(`保存失败：${describeFsError(err)}`)
+  }
+
+  // A finished backup is where the reminder counts from.
+  const meta = await readMetaOrDefault(paths)
+  const entryCount = (await readEntriesFromDisk(paths.entriesDir)).length
+  meta.settings.entriesAtLastBackup = entryCount
+  meta.updatedAt = new Date().toISOString()
+  await writeJsonUtf8(paths.metaFile, meta)
+
+  return {
+    path: targetPath,
+    dir: dirname(targetPath),
+    fileName: basename(targetPath),
+    bytes: zip.length,
+    entries: entryCount,
+    skills: await countSkills(paths.skillsDir),
+    files: sources.length,
+    createdAt: meta.updatedAt,
+    skipped
+  }
+}
+
+export function createBackup(rootDir: string, targetPath: unknown): Promise<BackupResult> {
+  return serialize(() => createBackupUnlocked(rootDir, targetPath))
+}
+
+interface LoadedBackup {
+  filePath: string
+  fileName: string
+  bytes: number
+  /** Files with the vault root already stripped, so `entries/lib-1.json` is always at the top. */
+  files: ZipEntry[]
+}
+
+function findBackupRoot(files: ZipEntry[]): string | null {
+  if (files.some((file) => file.name === 'vault.json')) return ''
+  const tops = new Set(files.map((file) => file.name.split('/')[0]))
+  if (tops.size !== 1) return null
+  const top = [...tops][0]
+  return files.some((file) => file.name === `${top}/vault.json`) ? `${top}/` : null
+}
+
+async function loadBackup(filePathInput: unknown): Promise<LoadedBackup> {
+  if (typeof filePathInput !== 'string' || !isAbsolute(filePathInput)) {
+    throw new Error('请选择有效的备份文件')
+  }
+  let info: Awaited<ReturnType<typeof stat>>
+  try {
+    info = await stat(filePathInput)
+  } catch {
+    throw new Error('找不到这个备份文件')
+  }
+  if (!info.isFile()) throw new Error('这不是一个文件')
+  if (info.size > ZIP_MAX_ARCHIVE_BYTES) throw new Error('备份文件超过 1 GB，无法读取')
+
+  let buffer: Buffer
+  try {
+    buffer = await readFile(filePathInput)
+  } catch {
+    throw new Error('备份文件读取失败')
+  }
+  let files: ZipEntry[]
+  try {
+    files = readZip(buffer)
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : '备份文件读不懂')
+  }
+  const root = findBackupRoot(files)
+  if (root === null) throw new Error('这不是炼丹炉的备份文件（里面没有 vault.json）')
+  return {
+    filePath: filePathInput,
+    fileName: basename(filePathInput),
+    bytes: buffer.length,
+    files: root ? files.map((file) => ({ ...file, name: file.name.slice(root.length) })) : files
+  }
+}
+
+interface BackupCounts {
+  entries: number
+  skills: number
+  inbox: number
+  queue: number
+  trash: number
+  updatedAt: string
+}
+
+function countBackup(files: ZipEntry[]): BackupCounts {
+  const counts: BackupCounts = {
+    entries: 0,
+    skills: 0,
+    inbox: 0,
+    queue: 0,
+    trash: 0,
+    updatedAt: ''
+  }
+  for (const file of files) {
+    const parts = file.name.split('/')
+    if (file.name === 'vault.json') {
+      try {
+        const meta = JSON.parse(file.data.toString('utf-8')) as { updatedAt?: unknown }
+        if (typeof meta.updatedAt === 'string') counts.updatedAt = meta.updatedAt
+      } catch {
+        // A vault.json that cannot be read is replaced by a fresh one on the next start.
+      }
+    } else if (parts.length === 2 && parts[0] === 'entries' && parts[1].endsWith('.json')) {
+      try {
+        if (isValidEntry(JSON.parse(file.data.toString('utf-8')))) counts.entries += 1
+      } catch {
+        // Not an entry file.
+      }
+    } else if (
+      parts.length === 3 &&
+      parts[0] === 'skills' &&
+      parts[2] === 'SKILL.md' &&
+      isSafeSkillSlug(parts[1])
+    ) {
+      counts.skills += 1
+    } else if (parts.length === 2 && parts[0] === 'inbox' && isDraftFileName(parts[1])) {
+      counts.inbox += 1
+    } else if (parts.length === 2 && parts[0] === 'queue' && isSafeQueueFileName(parts[1])) {
+      counts.queue += 1
+    } else if (parts.length === 2 && parts[0] === 'trash' && parts[1].endsWith('.json')) {
+      counts.trash += 1
+    }
+  }
+  return counts
+}
+
+async function inspectBackupUnlocked(rootDir: string, filePath: unknown): Promise<BackupPreview> {
+  const backup = await loadBackup(filePath)
+  const counts = countBackup(backup.files)
+  const paths = resolveVaultPaths(rootDir)
+  const [entries, skills, inbox, queue, info] = await Promise.all([
+    readEntriesFromDisk(paths.entriesDir),
+    countSkills(paths.skillsDir),
+    countInboxItems(paths.inboxDir),
+    readQueueItemsUnlocked(paths),
+    stat(backup.filePath)
+  ])
+  return {
+    filePath: backup.filePath,
+    fileName: backup.fileName,
+    bytes: backup.bytes,
+    createdAt: counts.updatedAt || info.mtime.toISOString(),
+    entries: counts.entries,
+    skills: counts.skills,
+    inbox: counts.inbox,
+    queue: counts.queue,
+    trash: counts.trash,
+    files: backup.files.length,
+    currentEntries: entries.length,
+    currentSkills: skills,
+    currentInbox: inbox,
+    currentQueue: queue.length
+  }
+}
+
+export function inspectBackup(rootDir: string, filePath: unknown): Promise<BackupPreview> {
+  return serialize(() => inspectBackupUnlocked(rootDir, filePath))
+}
+
+/** Move everything in the vault aside first, so a locked file stops the restore before anything is gone. */
+async function clearVaultContents(root: string): Promise<void> {
+  const names = await readdir(root)
+  const tag = `.restore-old-${Date.now()}`
+  const parked: string[] = []
+  try {
+    for (let index = 0; index < names.length; index += 1) {
+      await rename(join(root, names[index]), join(root, `${tag}-${index}`))
+      parked.push(names[index])
+    }
+  } catch {
+    for (let index = parked.length - 1; index >= 0; index -= 1) {
+      await rename(join(root, `${tag}-${index}`), join(root, parked[index])).catch(() => {})
+    }
+    throw new Error('经验库里有文件正被占用，恢复已取消；请先关掉占用它的程序再试')
+  }
+  for (let index = 0; index < parked.length; index += 1) {
+    await rm(join(root, `${tag}-${index}`), { recursive: true, force: true })
+  }
+}
+
+async function restoreBackupUnlocked(
+  rootDir: string,
+  filePath: unknown
+): Promise<BackupRestoreResult> {
+  const backup = await loadBackup(filePath)
+  const counts = countBackup(backup.files)
+  const paths = resolveVaultPaths(rootDir)
+  if (isInside(paths.root, backup.filePath)) {
+    throw new Error('备份文件放在经验库文件夹里了，请先把它挪到别处再恢复')
+  }
+
+  // Nothing is replaced before the vault as it is now has been backed up successfully.
+  const stamp = basename(suggestBackupFileName(new Date()), '.zip').replace('炼丹炉备份-', '')
+  const safetyPath = join(dirname(backup.filePath), `炼丹炉恢复前自动备份-${stamp}.zip`)
+  await createBackupUnlocked(rootDir, safetyPath)
+
+  await clearVaultContents(paths.root)
+  for (const file of backup.files) {
+    const target = join(paths.root, ...file.name.split('/'))
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, file.data)
+  }
+
+  // The restored vault starts counting the reminder again from what it now holds.
+  const metaPath = join(paths.root, 'vault.json')
+  try {
+    const meta = JSON.parse(await readFile(metaPath, 'utf-8')) as Record<string, unknown>
+    const settings = (
+      meta.settings && typeof meta.settings === 'object' ? meta.settings : {}
+    ) as Record<string, unknown>
+    settings.entriesAtLastBackup = counts.entries
+    meta.settings = settings
+    await writeJsonUtf8(metaPath, meta)
+  } catch {
+    // Without a readable vault.json the next start simply writes a fresh one.
+  }
+
+  return {
+    safetyPath,
+    entries: counts.entries,
+    skills: counts.skills,
+    files: backup.files.length,
+    bytes: backup.bytes
+  }
+}
+
+export function restoreBackup(rootDir: string, filePath: unknown): Promise<BackupRestoreResult> {
+  return serialize(() => restoreBackupUnlocked(rootDir, filePath))
 }
