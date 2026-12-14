@@ -1,7 +1,11 @@
+/** The brand mark in the title bar: the same cauldron and elixir dot as the app icon. */
 export function BrandMarkIcon() {
   return (
-    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
-      <path d="M3 13L13 3M13 3H6M13 3V10" />
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="2.6" r="1.5" fill="#d94826" />
+      <rect x="2.6" y="4.8" width="10.8" height="2" rx="1" fill="currentColor" />
+      <path d="M3.4 6.6h9.2c0 3.3-1.9 5.1-4.6 5.1S3.4 9.9 3.4 6.6Z" fill="currentColor" />
+      <path d="M5 11.1h1.3l-.5 2.9H4.3l.7-2.9Zm4.7 0H11l.7 2.9h-1.5l-.5-2.9Z" fill="currentColor" />
     </svg>
   )
 }
